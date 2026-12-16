@@ -299,6 +299,12 @@ jobs:
       - name: Compose no-new-privileges smoke test
         run: tests/compose-no-new-privileges-smoke.sh
 
+      - name: ImmichFrame container contract smoke test
+        run: tests/immichframe-compose-smoke.sh
+
+      - name: ImmichFrame settings render smoke test
+        run: tests/immichframe-settings-render-smoke.sh
+
       # A recovery point for volume-backed state: dump, checksum, metadata,
       # restore, and the file modes a private key depends on.
       - name: Volume recovery point smoke test

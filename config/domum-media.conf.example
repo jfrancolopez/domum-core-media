@@ -53,6 +53,11 @@ ENABLE_TAILSCALE=0
 # Photos (the whole reason this box exists)
 ENABLE_IMMICH=1
 
+# ImmichFrame — a read-only slideshow of a SELECTED Immich album. Default OFF:
+# it needs a least-privilege Immich API key and an explicit album choice, and
+# with neither it would show the entire library. See docs/SETUP-IMMICHFRAME.md.
+ENABLE_IMMICHFRAME=0
+
 # Media streaming
 ENABLE_JELLYFIN=1
 ENABLE_PLEX=1
@@ -82,6 +87,7 @@ PLEX_HOST=plex.example.test
 NAVIDROME_HOST=music.example.test
 CALIBRE_WEB_HOST=books.example.test
 KAVITA_HOST=kavita.example.test
+IMMICHFRAME_HOST=frame.example.test
 
 # ============================================================
 # SECTION: Update policy — Class A (infrastructure, low-risk)
@@ -103,6 +109,35 @@ UPTIME_KUMA_AUTO_UPDATE_DELAY_DAYS=7
 TAILSCALE_IMAGE=tailscale/tailscale:stable
 TAILSCALE_AUTO_UPDATE=1
 TAILSCALE_AUTO_UPDATE_DELAY_DAYS=14
+
+# ImmichFrame. Pinned by TAG AND DIGEST, so a retagged upstream release cannot
+# change what runs. AUTO_UPDATE stays 0: there is nothing for a digest pin to
+# update to, and the only way to move it is to change this line deliberately.
+IMMICHFRAME_IMAGE=ghcr.io/immichframe/immichframe:v1.0.40.0@sha256:907902c8be42629ea71b13e5f5b7996d83f2420270e2c404ebf282d2fd00c39a
+IMMICHFRAME_AUTO_UPDATE=0
+IMMICHFRAME_AUTO_UPDATE_DELAY_DAYS=30
+
+# Which photos the frame may show. AT LEAST ONE of albums / people / tags must
+# be set, or `apply` REFUSES: with all three empty, upstream resolves the
+# selection as the whole library. Album UUIDs come from the Immich album URL.
+IMMICHFRAME_ALBUMS=
+IMMICHFRAME_EXCLUDED_ALBUMS=
+IMMICHFRAME_PEOPLE=
+IMMICHFRAME_TAGS=
+
+# Where the frame reaches Immich. The in-cluster name keeps the API key and the
+# photo bytes off the network entirely.
+IMMICHFRAME_IMMICH_URL=http://immich_server:2283
+
+# Rendered configuration directory. It holds Settings.json, which carries the
+# Immich API key, so it lives under the secrets directory and is mounted
+# read-only into the container.
+IMMICHFRAME_CONFIG_DIR=/etc/domum-core-media/secrets/immichframe
+
+IMMICHFRAME_INTERVAL=45
+IMMICHFRAME_LOG_LEVEL=Information
+IMMICHFRAME_MEM_LIMIT=768m
+IMMICHFRAME_CPUS=1.0
 
 # ============================================================
 # SECTION: Update policy — Class B (stateful media apps)

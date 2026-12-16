@@ -1,0 +1,114 @@
+# ImmichFrame -- a read-only slideshow client for the Immich library.
+#
+# WHAT IT IS NOT GIVEN, deliberately:
+#   - no Immich database credentials and no route to PostgreSQL's port from a
+#     published interface; it talks to immich_server's HTTP API only;
+#   - no bind mount of /srv/data/immich. The originals are never on its
+#     filesystem. Every photo arrives over the API, scoped by the API key and
+#     by the album allow-list in Settings.json;
+#   - no published host port. The only way in is Traefik on :443;
+#   - no writable filesystem. `read_only: true`; /tmp and the .NET
+#     DataProtection directory are tmpfs. In file-configuration mode the app
+#     writes nothing durable, so there is no state to lose and nothing to
+#     back up beyond the rendered Settings.json (which the recovery pack
+#     carries, as a secret).
+#
+# CONFIGURATION IS A FILE, NOT THE ADMIN UI. IMMICHFRAME_CONFIG_SOURCE=file
+# makes Settings.json the single source of truth and DISABLES the /admin UI
+# outright. That matters here for a specific reason: upstream documents that
+# the admin UI shows stored Immich API keys to any logged-in admin in plain
+# text. With file mode there is no admin UI to log in to, no immichframe.db,
+# and no first-run password-setting window during which the instance is
+# unprotected. Unknown keys in the file abort startup, so a typo fails loudly
+# instead of silently falling back to a default that shows the whole library.
+#
+# THE HEALTHCHECK ASKS A REAL ENDPOINT. This is a SvelteKit single-page app:
+# `/`, `/admin`, `/health`, `/healthz`, `/api/health` and
+# `/definitely-not-a-route` ALL answer 200 with the SPA shell -- measured
+# 2026-12-15 against v1.0.40.0. A 200 therefore proves nothing. /api/Config is
+# a real controller that returns JSON, so the check requires the body to
+# contain "interval". The image has no curl, wget, nc, python or busybox, so
+# the probe is pure bash over /dev/tcp (bash IS present at /usr/bin/bash).
+services:
+  immichframe:
+    image: ${IMMICHFRAME_IMAGE}
+    container_name: immichframe
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    # The image's own USER is 1000; stated here so the config file's
+    # root:1000 0640 ownership is a declared contract, not an inherited
+    # accident that an image rebuild could change.
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+      # ASP.NET DataProtection key ring. HOME is /home/ubuntu in this image and
+      # the directory is 0750 ubuntu:ubuntu, so the tmpfs must carry the same
+      # ownership or startup logs a key-persistence warning on a read-only root.
+      - /home/ubuntu/.aspnet:rw,noexec,nosuid,uid=1000,gid=1000,size=4m
+    networks:
+      # Traefik's docker provider is pinned to domum-proxy, so the route needs
+      # this one. domum-internal is how it reaches immich_server WITHOUT
+      # leaving the host: IMMICHFRAME_IMMICH_URL defaults to
+      # http://immich_server:2283. Two networks is the minimum that buys both.
+      - domum-proxy
+      - domum-internal
+    environment:
+      TZ: ${TZ}
+      IMMICHFRAME_CONFIG_SOURCE: file
+      LOG_LEVEL: ${IMMICHFRAME_LOG_LEVEL}
+    volumes:
+      # Read-only, and rendered by `render_immichframe_settings` into the
+      # secrets directory because it carries the Immich API key and the viewer
+      # authentication secret. It is never a tracked file.
+      - ${IMMICHFRAME_CONFIG_DIR:?IMMICHFRAME_CONFIG_DIR is required}:/app/Config:ro
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        # $$resp, not $resp: docker compose interpolates $VAR in this file, so
+        # a single $ makes the shell see `case "" in` -- the probe then never
+        # matches and the container is permanently unhealthy. Measured: compose
+        # warned "The \"resp\" variable is not set" and emitted the empty form.
+        # Same escaping as search_path="$$user" in compose/photos/immich.yml.
+        #
+        # The whole response is read with `read -d ""` -- read until NUL, i.e.
+        # until EOF -- and NOT line by line. A line-at-a-time loop drops the
+        # final line when it has no trailing newline, which is exactly the body
+        # of a Content-Length response: measured, the probe answered "unhealthy"
+        # against a server returning {"interval":45} with no trailing newline.
+        # It passed against the real container only because Kestrel answers
+        # chunked, which happens to end with CRLF. A probe that depends on the
+        # transfer encoding is not a probe.
+        - 'exec 3<>/dev/tcp/127.0.0.1/8080 || exit 1; printf "GET /api/Config HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; IFS= read -r -t 10 -d "" resp <&3; case "$$resp" in *\"interval\"*) exit 0;; esac; exit 1'
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    # There is no /etc/docker/daemon.json on this host, so the json-file driver
+    # is unbounded by default. Bound it here rather than leave one more
+    # unbounded writer on the root filesystem.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    mem_limit: ${IMMICHFRAME_MEM_LIMIT}
+    cpus: ${IMMICHFRAME_CPUS}
+    pids_limit: 256
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=domum-proxy
+      - traefik.http.routers.immichframe.rule=Host(`${IMMICHFRAME_HOST}`)
+      - traefik.http.routers.immichframe.entrypoints=websecure
+      - traefik.http.routers.immichframe.tls=true
+      - traefik.http.routers.immichframe.tls.certresolver=cf
+      - traefik.http.routers.immichframe.middlewares=securityHeaders@file
+      - traefik.http.services.immichframe.loadbalancer.server.port=8080
+
+networks:
+  domum-proxy:
+    external: true
+  domum-internal:
+    external: true

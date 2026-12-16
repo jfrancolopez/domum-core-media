@@ -900,6 +900,7 @@ navidrome|ENABLE_NAVIDROME|NAVIDROME_IMAGE|NAVIDROME_AUTO_UPDATE|NAVIDROME_AUTO_
 calibre-web|ENABLE_CALIBRE_WEB|CALIBRE_WEB_IMAGE|CALIBRE_WEB_AUTO_UPDATE|CALIBRE_WEB_AUTO_UPDATE_DELAY_DAYS|calibre-web
 kavita|ENABLE_KAVITA|KAVITA_IMAGE|KAVITA_AUTO_UPDATE|KAVITA_AUTO_UPDATE_DELAY_DAYS|kavita
 uptime-kuma|ENABLE_UPTIME_KUMA|UPTIME_KUMA_IMAGE|UPTIME_KUMA_AUTO_UPDATE|UPTIME_KUMA_AUTO_UPDATE_DELAY_DAYS|uptime-kuma
+immichframe|ENABLE_IMMICHFRAME|IMMICHFRAME_IMAGE|IMMICHFRAME_AUTO_UPDATE|IMMICHFRAME_AUTO_UPDATE_DELAY_DAYS|immichframe
 restic-rest-server|ENABLE_RESTIC_REST_SERVER|RESTIC_REST_SERVER_IMAGE|RESTIC_REST_SERVER_AUTO_UPDATE|RESTIC_REST_SERVER_AUTO_UPDATE_DELAY_DAYS|restic-rest-server
 EOF
 }
@@ -924,6 +925,7 @@ traefik|ENABLE_TRAEFIK|A|14|traefik|TRAEFIK_IMAGE|
 docker-socket-proxy|ENABLE_TRAEFIK|A|14|docker-socket-proxy|DOCKER_SOCKET_PROXY_IMAGE|
 tailscale|ENABLE_TAILSCALE|A|14|tailscale|TAILSCALE_IMAGE|
 uptime-kuma|ENABLE_UPTIME_KUMA|A|14|uptime-kuma|UPTIME_KUMA_IMAGE|
+immichframe|ENABLE_IMMICHFRAME|A|30|immichframe|IMMICHFRAME_IMAGE|
 jellyfin|ENABLE_JELLYFIN|B|21|jellyfin|JELLYFIN_IMAGE|
 plex|ENABLE_PLEX|B|21|plex|PLEX_IMAGE|
 navidrome|ENABLE_NAVIDROME|B|21|navidrome|NAVIDROME_IMAGE|
@@ -1588,6 +1590,9 @@ compose_files_for_enabled_services() {
   if [[ "${ENABLE_IMMICH:-0}" == "1" ]]; then
     files+=("$DOMUM_DIR/compose/photos/immich.yml")
   fi
+  if [[ "${ENABLE_IMMICHFRAME:-0}" == "1" ]]; then
+    files+=("$DOMUM_DIR/compose/photos/immichframe.yml")
+  fi
   if [[ "${ENABLE_JELLYFIN:-0}" == "1" ]]; then
     files+=("$DOMUM_DIR/compose/media/jellyfin.yml")
   fi
@@ -1647,6 +1652,23 @@ export_env_for_compose() {
   export IMMICH_HOST="${IMMICH_HOST:-photos.${DOMUM_DOMAIN}}"
   export IMMICH_DB_USERNAME="${IMMICH_DB_USERNAME:-postgres}"
   export IMMICH_DB_DATABASE_NAME="${IMMICH_DB_DATABASE_NAME:-immich}"
+  # ImmichFrame is pinned by TAG AND DIGEST. The tag says which release a human
+  # chose; the digest is what docker actually resolves, so a retagged
+  # :v1.0.40.0 upstream cannot change what runs here. IMMICHFRAME_AUTO_UPDATE is
+  # 0 and must stay 0: a digest-pinned reference has nothing to "update" to, and
+  # the frame reads a family photo library through an API key.
+  export IMMICHFRAME_IMAGE="${IMMICHFRAME_IMAGE:-ghcr.io/immichframe/immichframe:v1.0.40.0@sha256:907902c8be42629ea71b13e5f5b7996d83f2420270e2c404ebf282d2fd00c39a}"
+  export IMMICHFRAME_AUTO_UPDATE="${IMMICHFRAME_AUTO_UPDATE:-0}"
+  export IMMICHFRAME_AUTO_UPDATE_DELAY_DAYS="${IMMICHFRAME_AUTO_UPDATE_DELAY_DAYS:-30}"
+  export IMMICHFRAME_HOST="${IMMICHFRAME_HOST:-frame.${DOMUM_DOMAIN}}"
+  export IMMICHFRAME_CONFIG_DIR="${IMMICHFRAME_CONFIG_DIR:-$SECRETS_DIR/immichframe}"
+  # In-cluster, so the API key and the photo bytes never leave the host. The
+  # public hostname would work too and was measured to work, but it exits to
+  # Traefik and back for no gain.
+  export IMMICHFRAME_IMMICH_URL="${IMMICHFRAME_IMMICH_URL:-http://immich_server:2283}"
+  export IMMICHFRAME_LOG_LEVEL="${IMMICHFRAME_LOG_LEVEL:-Information}"
+  export IMMICHFRAME_MEM_LIMIT="${IMMICHFRAME_MEM_LIMIT:-768m}"
+  export IMMICHFRAME_CPUS="${IMMICHFRAME_CPUS:-1.0}"
   export JELLYFIN_IMAGE="${JELLYFIN_IMAGE:-lscr.io/linuxserver/jellyfin:latest}"
   export JELLYFIN_AUTO_UPDATE="${JELLYFIN_AUTO_UPDATE:-0}"
   export JELLYFIN_AUTO_UPDATE_DELAY_DAYS="${JELLYFIN_AUTO_UPDATE_DELAY_DAYS:-21}"
@@ -1740,6 +1762,269 @@ export_env_for_compose() {
       echo "[domum-media] pinned $_pin_var=$_pin_val" >&2
     done < <(compose_running_image_pins)
   fi
+}
+
+# ---- ImmichFrame -------------------------------------------------------
+#
+# Settings.json is RENDERED, never tracked: it carries the Immich API key and
+# the viewer authentication secret, so it lives in the secrets directory with
+# the rest of them and the recovery pack picks it up from
+# recovery_pack_secret_files.
+#
+# It is built with `jq -n --arg`, not envsubst and not a heredoc. The values
+# are operator-supplied secrets; a `"` or a `\` in one would make a template
+# emit invalid JSON, and ImmichFrame's file mode ABORTS STARTUP on a parse
+# error. jq is the only form here that cannot produce a broken document.
+
+immichframe_api_key_file() { printf '%s/immichframe_api_key' "$SECRETS_DIR"; }
+immichframe_auth_secret_file() { printf '%s/immichframe_auth_secret' "$SECRETS_DIR"; }
+immichframe_settings_file() {
+  printf '%s/Settings.json' "${IMMICHFRAME_CONFIG_DIR:-$SECRETS_DIR/immichframe}"
+}
+
+# The exact set of keys this renderer emits. ImmichFrame's file mode rejects an
+# UNKNOWN key by aborting startup, so the audit runs here -- where it is a clear
+# message -- rather than as a container that will not come up.
+immichframe_known_general_keys() {
+  cat <<'EOF'
+Interval
+TransitionDuration
+ShowClock
+ShowProgressBar
+ShowPhotoDate
+ShowImageDesc
+ShowPeopleDesc
+ShowTagsDesc
+ShowAlbumName
+ShowImageLocation
+DownloadImages
+Layout
+Style
+WeatherApiKey
+ShowWeatherDescription
+WeatherIconUrl
+Webhook
+Webcalendars
+AuthenticationSecret
+EOF
+}
+
+immichframe_known_account_keys() {
+  cat <<'EOF'
+ImmichServerUrl
+ApiKey
+Albums
+ExcludedAlbums
+People
+Tags
+ShowMemories
+ShowOnThisDayMemories
+ShowBirthdayMemories
+ShowFavorites
+ShowArchived
+ShowVideos
+EOF
+}
+
+# Whitespace- or comma-separated UUIDs -> one per line, validated.
+#
+# Errors go to STDERR and the function returns non-zero. It must NOT call `die`:
+# it is invoked from a command substitution, and `die` there exits only the
+# SUBSHELL while its message becomes part of the captured value. Measured, with
+# the first version of this code: an album id of `my-holiday-album` produced a
+# Settings.json whose Albums list held one element -- the refusal text itself,
+# JSON-encoded -- and the renderer reported "1 album(s) selected". The caller
+# checks the status with `|| die`, which works whether or not errexit is set.
+immichframe_validate_uuids() {  # $1 = raw value, $2 = what it is
+  local raw="${1:-}" what="${2:-id}" id
+  local -a _if_ids=()
+  raw="${raw//,/ }"
+  read -r -a _if_ids <<< "$raw"
+  for id in "${_if_ids[@]}"; do
+    [[ -n "$id" ]] || continue
+    if [[ ! "$id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+      printf 'IMMICHFRAME: %s %q is not a UUID. Copy the id out of the Immich URL, e.g. /albums/<uuid>.\n' \
+        "$what" "$id" >&2
+      return 1
+    fi
+    printf '%s\n' "$id"
+  done
+  return 0
+}
+
+# A JSON array of the newline-separated values in $1, or [] when it is empty.
+# jq -R on EMPTY input yields one empty string, i.e. [""] -- which would read as
+# "one album selected" and defeat the whole-library gate -- so the empty case is
+# answered before jq sees anything.
+immichframe_json_array() {  # $1 = newline-separated values
+  local list="${1:-}"
+  [[ -n "$list" ]] || { printf '[]'; return 0; }
+  jq -R . <<< "$list" | jq -sc .
+}
+
+# Comma-separated strings (Immich tag paths) -> one per line.
+immichframe_split_csv() {  # $1 = raw value
+  local raw="${1:-}" item
+  # Deliberately NOT named `out` or `parts`: those are string locals elsewhere
+  # in this file, and shellcheck reads one file as one scope -- reusing the name
+  # turns every later `"$out"` into SC2178/SC2128 and fails CI (CLAUDE.md 9).
+  local -a _if_split=()
+  IFS=',' read -r -a _if_split <<< "$raw"
+  for item in "${_if_split[@]}"; do
+    item="$(trim_spaces "$item")"
+    [[ -n "$item" ]] && printf '%s\n' "$item"
+  done
+  return 0
+}
+
+render_immichframe_settings() {
+  [[ "${ENABLE_IMMICHFRAME:-0}" == "1" ]] || return 0
+  cmd_exists jq || die "jq is required to render the ImmichFrame configuration (apt install -y jq)."
+
+  local dir settings api_key auth_secret
+  dir="${IMMICHFRAME_CONFIG_DIR:-$SECRETS_DIR/immichframe}"
+  settings="$dir/Settings.json"
+
+  # The API key is mandatory. ImmichFrame validates that one of ApiKey or
+  # ApiKeyFile is non-empty and throws otherwise, so an absent key is a
+  # container that never starts -- say so here instead.
+  api_key="$(read_secret_file_value "$(immichframe_api_key_file)" || true)"
+  [[ -n "$api_key" ]] || die "ImmichFrame is enabled but $(immichframe_api_key_file) is missing or empty.
+Create a LEAST-PRIVILEGE Immich API key (Account Settings -> API Keys) with only:
+  album.read album.statistics asset.view asset.read asset.statistics
+  face.read memory.read person.read person.statistics tag.read
+then: sudo install -m 600 -o root -g root /dev/null $(immichframe_api_key_file)
+      printf '%s' '<the key>' | sudo tee $(immichframe_api_key_file) >/dev/null"
+
+  # Validated in the CALLER's shell, so a bad id stops the render instead of
+  # being captured as data (see immichframe_validate_uuids).
+  local albums_list excluded_list people_list tags_list
+  local albums_json people_json tags_json excluded_json
+  albums_list="$(immichframe_validate_uuids "${IMMICHFRAME_ALBUMS:-}" "album id")" \
+    || die "IMMICHFRAME_ALBUMS holds a value that is not an album UUID (named above). Fix it in $CFG_FILE."
+  excluded_list="$(immichframe_validate_uuids "${IMMICHFRAME_EXCLUDED_ALBUMS:-}" "excluded album id")" \
+    || die "IMMICHFRAME_EXCLUDED_ALBUMS holds a value that is not an album UUID (named above). Fix it in $CFG_FILE."
+  people_list="$(immichframe_validate_uuids "${IMMICHFRAME_PEOPLE:-}" "person id")" \
+    || die "IMMICHFRAME_PEOPLE holds a value that is not a person UUID (named above). Fix it in $CFG_FILE."
+  tags_list="$(immichframe_split_csv "${IMMICHFRAME_TAGS:-}")"
+  albums_json="$(immichframe_json_array "$albums_list")"
+  excluded_json="$(immichframe_json_array "$excluded_list")"
+  people_json="$(immichframe_json_array "$people_list")"
+  tags_json="$(immichframe_json_array "$tags_list")"
+
+  # THE WHOLE-LIBRARY GATE. Measured against the upstream behaviour it exists
+  # to prevent: with Albums, People and Tags all empty and ShowFavorites off,
+  # ImmichFrame asks Immich for the ENTIRE library. For a family photo
+  # collection that is the wrong default to arrive at by omission, so it is
+  # refused rather than warned about -- a warning next to a slideshow that is
+  # already showing everything protects nothing.
+  if [[ "$albums_json" == "[]" && "$people_json" == "[]" && "$tags_json" == "[]" ]]; then
+    [[ "${IMMICHFRAME_ALLOW_WHOLE_LIBRARY:-0}" == "1" ]] || die "ImmichFrame has no album, person or tag selected, which upstream resolves as THE WHOLE LIBRARY.
+Set IMMICHFRAME_ALBUMS to one or more album UUIDs in $CFG_FILE.
+To deliberately show everything: IMMICHFRAME_ALLOW_WHOLE_LIBRARY=1"
+    warn "IMMICHFRAME_ALLOW_WHOLE_LIBRARY=1: the frame will show the ENTIRE Immich library."
+  fi
+
+  # Viewer authentication. The admin UI does not exist in file mode, so this
+  # secret is the only thing standing in front of the photo API. Refused when
+  # absent for the same reason as above.
+  auth_secret="$(read_secret_file_value "$(immichframe_auth_secret_file)" || true)"
+  if [[ -z "$auth_secret" ]]; then
+    [[ "${IMMICHFRAME_ALLOW_UNAUTHENTICATED:-0}" == "1" ]] || die "ImmichFrame has no viewer authentication secret.
+Create one:  sudo domum-media configure   (or)
+  printf '%s' \"\$(openssl rand -base64 32)\" | sudo tee $(immichframe_auth_secret_file) >/dev/null
+  sudo chmod 600 $(immichframe_auth_secret_file)
+The frame is then opened as  https://${IMMICHFRAME_HOST:-frame.example}/?authsecret=<secret>
+To deliberately run it unauthenticated: IMMICHFRAME_ALLOW_UNAUTHENTICATED=1"
+    warn "IMMICHFRAME_ALLOW_UNAUTHENTICATED=1: anything that can reach ${IMMICHFRAME_HOST:-the frame} can read the selected photos."
+  fi
+
+  local rendered
+  rendered="$(jq -n \
+    --arg url "${IMMICHFRAME_IMMICH_URL:-http://immich_server:2283}" \
+    --arg key "$api_key" \
+    --arg authsecret "$auth_secret" \
+    --argjson albums "$albums_json" \
+    --argjson excluded "$excluded_json" \
+    --argjson people "$people_json" \
+    --argjson tags "$tags_json" \
+    --argjson interval "${IMMICHFRAME_INTERVAL:-45}" \
+    '{
+      General: {
+        Interval: $interval,
+        TransitionDuration: 2,
+        ShowClock: true,
+        ShowProgressBar: true,
+        ShowPhotoDate: true,
+        ShowImageDesc: false,
+        ShowPeopleDesc: false,
+        ShowTagsDesc: false,
+        ShowAlbumName: true,
+        ShowImageLocation: false,
+        DownloadImages: false,
+        Layout: "splitview",
+        Style: "none",
+        WeatherApiKey: "",
+        ShowWeatherDescription: false,
+        WeatherIconUrl: null,
+        Webhook: null,
+        Webcalendars: [],
+        AuthenticationSecret: (if ($authsecret|length) > 0 then $authsecret else null end)
+      },
+      Accounts: [
+        {
+          ImmichServerUrl: $url,
+          ApiKey: $key,
+          Albums: $albums,
+          ExcludedAlbums: $excluded,
+          People: $people,
+          Tags: $tags,
+          ShowMemories: false,
+          ShowOnThisDayMemories: false,
+          ShowBirthdayMemories: false,
+          ShowFavorites: false,
+          ShowArchived: false,
+          ShowVideos: false
+        }
+      ]
+    }')" || die "Could not render the ImmichFrame configuration."
+
+  immichframe_assert_rendered_keys "$rendered"
+
+  install -d -m 0750 -o root -g 1000 "$dir" 2>/dev/null || install -d -m 0750 "$dir"
+  # Staged and renamed, like every other secret this CLI writes: a truncated
+  # Settings.json is a container that will not start, and the frame must never
+  # be one interrupted write away from that.
+  local tmp
+  tmp="$(mktemp "$dir/.Settings.json.XXXXXX")" || die "Could not stage $settings."
+  printf '%s\n' "$rendered" > "$tmp" || { rm -f -- "$tmp"; die "Could not write $tmp."; }
+  chmod 0640 -- "$tmp" || { rm -f -- "$tmp"; die "Could not chmod $tmp."; }
+  # Readable by the container's uid 1000 and by nobody else. chown may fail
+  # when this runs unprivileged in a test fixture; the mode is what matters and
+  # is asserted either way.
+  chown root:1000 -- "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$settings" || { rm -f -- "$tmp"; die "Could not install $settings."; }
+  echo "[domum-media] ImmichFrame: rendered $settings ($(jq -r '.Accounts[0].Albums|length' <<< "$rendered") album(s) selected)"
+}
+
+# Every key the renderer emitted must be one ImmichFrame accepts. The container
+# would otherwise refuse to start with a JSON mapping error, which is a much
+# worse place to learn it: `apply` would report success and the frame would be
+# down.
+immichframe_assert_rendered_keys() {  # $1 = rendered JSON
+  local rendered="$1" known key
+  known="$(immichframe_known_general_keys)"
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    grep -qxF -- "$key" <<< "$known" \
+      || die "Internal error: ImmichFrame General key '$key' is not in immichframe_known_general_keys."
+  done < <(jq -r '.General|keys[]' <<< "$rendered")
+  known="$(immichframe_known_account_keys)"
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    grep -qxF -- "$key" <<< "$known" \
+      || die "Internal error: ImmichFrame account key '$key' is not in immichframe_known_account_keys."
+  done < <(jq -r '.Accounts[0]|keys[]' <<< "$rendered")
 }
 
 render_traefik_dynamic() {
@@ -4543,6 +4828,9 @@ apply() {
   validate_immich_secret_exports
 
   render_traefik_dynamic
+  # Before the compose run, so a refused configuration stops the apply instead
+  # of leaving the frame to fail its own startup after everything else moved.
+  render_immichframe_settings
   if [[ "${ENABLE_TRAEFIK:-0}" == "1" ]] && docker inspect traefik >/dev/null 2>&1; then
     echo "[domum-media] Restarting traefik to apply dynamic config..."
     docker restart traefik >/dev/null
@@ -5680,6 +5968,13 @@ recovery_pack_secret_files() {
   if [[ "${ENABLE_TRAEFIK:-0}" == "1" ]]; then
     printf '%s\n' "$SECRETS_DIR/cloudflare_api_token" \
       "${TRAEFIK_DASHBOARD_USERS_FILE:-$SECRETS_DIR/traefik_dashboard_users}"
+  fi
+  # The frame's API key, its viewer secret, and the rendered file that carries
+  # both. Settings.json is reproducible from the config plus the two keys, but
+  # shipping it means a rebuild does not have to re-derive the album selection.
+  if [[ "${ENABLE_IMMICHFRAME:-0}" == "1" ]]; then
+    printf '%s\n' "$(immichframe_api_key_file)" "$(immichframe_auth_secret_file)" \
+      "$(immichframe_settings_file)"
   fi
 
   local target target_type
@@ -9443,6 +9738,7 @@ doctor_traefik() {
   # record. tests/route-hostnames-smoke.sh pins it against the label.
   [[ "${ENABLE_UPTIME_KUMA:-0}" == "1" ]] && hosts+=("uptime-kuma|status-media.${DOMUM_DOMAIN:-}")
   [[ "${ENABLE_IMMICH:-0}" == "1" ]]      && hosts+=("immich|photos.${DOMUM_DOMAIN:-}")
+  [[ "${ENABLE_IMMICHFRAME:-0}" == "1" ]] && hosts+=("immichframe|${IMMICHFRAME_HOST:-}")
 
   echo "Configured hosts:"
   for entry in "${hosts[@]}"; do
@@ -9672,6 +9968,189 @@ doctor_navidrome() {
   fi
 }
 
+# Readiness for ImmichFrame, stated as separable claims rather than one verdict.
+#
+# A 200 from this application proves nothing: it is a single-page app, and `/`,
+# `/admin`, `/health`, `/healthz`, `/api/health` and an invented path all
+# answered 200 with the SPA shell when measured against v1.0.40.0. So each check
+# below names what it actually establishes, and the two that matter are
+# distinguished:
+#
+#   APP UP          -- /api/Config returns a JSON body (a real controller)
+#   PHOTOS FLOWING  -- /api/Asset returns an asset list, which requires the
+#                      Immich API key to be valid, scoped and accepted
+#
+# Anything not measured is printed as UNKNOWN, never as a pass.
+doctor_immichframe() {
+  need_root
+  load_cfg
+  export_env_for_compose
+
+  [[ "${ENABLE_IMMICHFRAME:-0}" == "1" ]] \
+    || die "ImmichFrame is not enabled in $CFG_FILE (ENABLE_IMMICHFRAME=0)."
+
+  local settings host immich_url
+  settings="$(immichframe_settings_file)"
+  host="${IMMICHFRAME_HOST:-}"
+  immich_url="${IMMICHFRAME_IMMICH_URL:-http://immich_server:2283}"
+
+  echo "ImmichFrame:"
+  echo "  host:        ${host:-unset}"
+  echo "  immich url:  $immich_url"
+  echo "  image:       ${IMMICHFRAME_IMAGE:-unset}"
+  echo
+
+  echo "Configuration file:"
+  if [[ -f "$settings" ]]; then
+    local mode owner albums people tags authsecret weather
+    mode="$(stat -c '%a' "$settings" 2>/dev/null || echo unknown)"
+    owner="$(stat -c '%U:%G (%u:%g)' "$settings" 2>/dev/null || echo unknown)"
+    echo "  path:  $settings"
+    echo "  mode:  $mode"
+    echo "  owner: $owner"
+    if cmd_exists jq && jq -e . "$settings" >/dev/null 2>&1; then
+      albums="$(jq -r '.Accounts[0].Albums|length' "$settings" 2>/dev/null || echo '?')"
+      people="$(jq -r '.Accounts[0].People|length' "$settings" 2>/dev/null || echo '?')"
+      tags="$(jq -r '.Accounts[0].Tags|length' "$settings" 2>/dev/null || echo '?')"
+      authsecret="$(jq -r 'if (.General.AuthenticationSecret // "") | length > 0 then "set" else "NOT SET" end' "$settings" 2>/dev/null || echo '?')"
+      weather="$(jq -r 'if (.General.WeatherApiKey // "") | length > 0 then "ENABLED" else "disabled" end' "$settings" 2>/dev/null || echo '?')"
+      echo "  parses:  yes"
+      echo "  scope:   $albums album(s), $people person(s), $tags tag(s)"
+      if [[ "$albums" == "0" && "$people" == "0" && "$tags" == "0" ]]; then
+        echo "  SCOPE:   WHOLE LIBRARY — nothing narrows the selection"
+      fi
+      echo "  archived: $(jq -r '.Accounts[0].ShowArchived' "$settings" 2>/dev/null || echo '?')   favorites: $(jq -r '.Accounts[0].ShowFavorites' "$settings" 2>/dev/null || echo '?')   memories: $(jq -r '.Accounts[0].ShowMemories' "$settings" 2>/dev/null || echo '?')"
+      echo "  viewer auth secret: $authsecret"
+      echo "  weather (off-box):  $weather"
+      echo "  webhook:            $(jq -r 'if (.General.Webhook // "") | length > 0 then "SET" else "none" end' "$settings" 2>/dev/null || echo '?')"
+      echo "  web calendars:      $(jq -r '.General.Webcalendars|length' "$settings" 2>/dev/null || echo '?')"
+    else
+      echo "  parses:  NO — the container will refuse to start (file mode aborts on a parse error)"
+    fi
+  else
+    echo "  path: $settings (missing — run: sudo domum-media apply)"
+  fi
+  echo
+
+  echo "Container:"
+  local st img health
+  st="$(container_status_summary immichframe)"
+  img="$(container_image_ref immichframe)"
+  health="$(docker inspect immichframe --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}no healthcheck{{end}}' 2>/dev/null || echo unknown)"
+  echo "  status: $st"
+  [[ -n "$img" ]] && echo "  image:  $img"
+  echo "  health: $health"
+  if container_exists immichframe; then
+    echo "  read-only rootfs: $(docker inspect immichframe --format '{{.HostConfig.ReadonlyRootfs}}' 2>/dev/null || echo unknown)"
+    echo "  published ports:  $(docker inspect immichframe --format '{{len .NetworkSettings.Ports}}' 2>/dev/null || echo unknown) mapping(s)"
+    echo "  networks:         $(docker inspect immichframe --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' 2>/dev/null || echo unknown)"
+  fi
+  echo
+
+  echo "Immich reachability, from inside the frame's own network namespace:"
+  if container_exists immichframe && [[ "$st" == running* ]]; then
+    local ver
+    ver="$(immichframe_exec_http "$immich_url/api/server/version" || true)"
+    if [[ -n "$ver" ]]; then
+      echo "  GET $immich_url/api/server/version -> $ver"
+      local maj
+      maj="$(sed -n 's/.*"major"[: ]*\([0-9]\+\).*/\1/p' <<< "$ver")"
+      if [[ -n "$maj" ]] && (( maj < 3 )); then
+        echo "  COMPATIBILITY: UNSUPPORTED — ImmichFrame v1.0.40.0 requires Immich v3.3.0 or newer."
+        echo "                 Measured 2026-12-15: the frame logs a CRITICAL at startup and /api/Asset returns 500."
+      fi
+    else
+      echo "  GET $immich_url/api/server/version -> UNKNOWN (no response)"
+    fi
+  else
+    echo "  UNKNOWN — the container is not running"
+  fi
+  echo
+
+  echo "Application surface (loopback inside the container):"
+  if container_exists immichframe && [[ "$st" == running* ]]; then
+    local cfg assets
+    cfg="$(immichframe_exec_http 'http://127.0.0.1:8080/api/Config' || true)"
+    if [[ "$cfg" == *'"interval"'* ]]; then
+      echo "  APP UP:         yes (/api/Config returned JSON)"
+    else
+      echo "  APP UP:         NO (/api/Config did not return a JSON body)"
+    fi
+    assets="$(immichframe_exec_http 'http://127.0.0.1:8080/api/Asset' || true)"
+    if [[ "$assets" == '['* ]]; then
+      echo "  PHOTOS FLOWING: yes (/api/Asset returned an asset list)"
+    else
+      echo "  PHOTOS FLOWING: NO (/api/Asset did not return an asset list) — the slideshow will be empty"
+    fi
+  else
+    echo "  UNKNOWN — the container is not running"
+  fi
+  echo
+
+  echo "Name resolution for $host:"
+  if [[ -z "$host" ]]; then
+    echo "  UNKNOWN — IMMICHFRAME_HOST is unset"
+  else
+    local resolved mine=0 addr
+    resolved="$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')"
+    if [[ -z "$resolved" ]]; then
+      echo "  does not resolve"
+    else
+      echo "  resolves to: $resolved"
+      while IFS= read -r addr; do
+        [[ -n "$addr" ]] || continue
+        grep -qF " $addr " <<< " $resolved " && mine=1
+      done < <(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}')
+      if (( mine == 1 )); then
+        echo "  points at THIS host: yes"
+      else
+        echo "  points at THIS host: NO — the name resolves somewhere else, so a browser will not reach Traefik here."
+        echo "  Fix: add an A record for $host on the LAN resolver and on the split-DNS resolver, pointing at this host."
+      fi
+    fi
+  fi
+  echo
+
+  echo "Recent log lines matching crit|error|unsupported|unauthor:"
+  if container_exists immichframe; then
+    local err
+    err="$(docker logs immichframe --tail 200 2>&1 | grep -iE 'crit|error|unsupported|unauthor' | tail -n 6 || true)"
+    if [[ -n "$err" ]]; then
+      printf '  %s\n' "${err//$'\n'/$'\n  '}"
+    else
+      echo "  (none)"
+    fi
+  else
+    echo "  the immichframe container does not exist"
+  fi
+}
+
+# One HTTP GET from inside the immichframe container, body only.
+#
+# The image ships no curl, wget, nc, python or busybox -- measured. It does ship
+# /usr/bin/bash, so this speaks HTTP/1.1 over /dev/tcp and returns everything
+# after the header block. Same mechanism as the container's healthcheck, so the
+# doctor and the healthcheck cannot disagree about what "reachable" means.
+immichframe_exec_http() {  # $1 = http://host:port/path
+  local url="${1:-}" hostport path
+  [[ "$url" == http://* ]] || return 1
+  hostport="${url#http://}"; hostport="${hostport%%/*}"
+  path="/${url#http://*/}"
+  [[ "$path" == /* ]] || path="/"
+  # The whole response in one `read -d ""` (read to EOF), then the body is
+  # whatever follows the blank line. A line-at-a-time loop drops the last line
+  # when it has no trailing newline -- which is the body of any Content-Length
+  # response -- so this helper and the container healthcheck both read to EOF.
+  docker exec immichframe bash -c '
+    exec 3<>/dev/tcp/"${1%%:*}"/"${1##*:}" || exit 1
+    printf "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" "$2" "$1" >&3
+    IFS= read -r -t 10 -d "" resp <&3
+    body="${resp#*$'"'"'\r\n\r\n'"'"'}"
+    [[ "$body" == "$resp" ]] && body="${resp#*$'"'"'\n\n'"'"'}"
+    printf "%s" "$body"
+  ' _ "$hostport" "$path" 2>/dev/null
+}
+
 doctor_cmd() {
   need_root
   local sub="${1:-}"
@@ -9681,7 +10160,8 @@ doctor_cmd() {
     backups) shift; doctor_backups "$@" ;;
     secrets) shift; doctor_secrets "$@" ;;
     navidrome) shift; doctor_navidrome "$@" ;;
-    *) die "Usage: domum-media doctor {immich|traefik|backups|secrets|navidrome}" ;;
+    immichframe) shift; doctor_immichframe "$@" ;;
+    *) die "Usage: domum-media doctor {immich|traefik|backups|secrets|navidrome|immichframe}" ;;
   esac
 }
 
@@ -14531,6 +15011,8 @@ state-pack-retention|storage prune-state-packs|storage_prune_state_packs
 state-capture-all|storage capture-all-state|storage_capture_all_state
 power-sample|power sample|power_sample_once
 power-status|power status|power_window_stats
+immichframe-readiness|doctor immichframe|doctor_immichframe
+immichframe-config-render|apply|render_immichframe_settings
 EOF
 }
 
@@ -15049,7 +15531,11 @@ Usage:
   domum-media cleanup {summary|images [--json]|snapshots} [--dry-run|--confirm]
   domum-media capabilities [--has <token>]
   domum-media recovery-pack {create [--no-email]|status}
-  domum-media doctor {immich|traefik|backups|secrets|navidrome}
+  domum-media doctor {immich|traefik|backups|secrets|navidrome|immichframe}
+                                            immichframe reports APP UP and
+                                            PHOTOS FLOWING separately: this app
+                                            answers 200 for every path, so a
+                                            200 is not evidence
   domum-media immich {refresh-bundle [--force]|check-bundle|apply-bundle|rollback|reset-db [--wipe-uploads]}
 
 Config:  $CFG_FILE
