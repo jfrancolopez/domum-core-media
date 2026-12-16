@@ -45,11 +45,29 @@ container_global_ipv6() {
 if [[ -n "${AURRAL_VALIDATE_LIB:-}" ]]; then return 0; fi
 
 ENV_FILE="${1:-/srv/data/experiments/aurral/aurral.env}"
+# DO NOT ASSERT A CAUSE. This used to print "a value containing spaces must be
+# quoted" for EVERY failure of `source`, including the common one: the file is
+# 0600 root and this validator was run without sudo. The operator was then told
+# to fix a quoting problem that did not exist. Measured 2026-12-15:
+# "Permission denied" followed by a quoting diagnosis.
+#
+# Each condition is now distinguished before the quoting hypothesis is reached,
+# and that hypothesis is only offered when the file WAS readable.
+if [[ ! -e "$ENV_FILE" ]]; then
+  echo "$ENV_FILE does not exist. Create it from experiments/aurral/aurral.env.example." >&2
+  exit 2
+fi
+if [[ ! -r "$ENV_FILE" ]]; then
+  echo "cannot READ $ENV_FILE (it is $(stat -c '%a %U:%G' "$ENV_FILE" 2>/dev/null || echo 'unreadable'))." >&2
+  echo "Run this validator as root:  sudo $0 $ENV_FILE" >&2
+  exit 2
+fi
 # shellcheck disable=SC1090
 # A value containing spaces must be QUOTED in that file: it is sourced, so
 # bash would read the second word as a command.
 source "$ENV_FILE" || {
-  echo "cannot source $ENV_FILE -- a value containing spaces must be quoted," >&2
+  echo "cannot source $ENV_FILE -- it is readable, so the likely cause is an" >&2
+  echo "unquoted value containing spaces," >&2
   echo "e.g. AURRAL_BLOCK_CIDRS=\"<range> <range> <range> <range>\"" >&2
   exit 2
 }
