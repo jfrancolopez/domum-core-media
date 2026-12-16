@@ -62,6 +62,12 @@ Run `operator/domum-media-immich-v3-upgrade.sh`. Without `--confirm` it
 measures, prints the plan and changes nothing; run it that way first and read
 the output.
 
+**It needs the current `main` deployed first.** Its preflight asks
+`capabilities --has config-read-write`, and the binary installed today answers
+`2` — token unknown — because that command ships with this work. The script
+says so and stops before measuring anything, rather than failing three stages
+in.
+
 ```bash
 sudo /opt/domum-core-media/operator/domum-media-immich-v3-upgrade.sh
 ```
@@ -139,6 +145,10 @@ those are the claims someone would otherwise assume.
 ```bash
 sudo /opt/domum-core-media/operator/domum-media-immich-v3-upgrade.sh --rollback-plan
 ```
+
+It prints real commands: `rollback list`, `rollback show <id>`,
+`rollback apply <id> --dry-run`, `rollback apply <id>`, or
+`immich rollback` for the newest Immich point.
 
 Rollback is **three things together**:
 

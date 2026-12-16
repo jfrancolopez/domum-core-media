@@ -4305,6 +4305,96 @@ immich_extract_image() {
   ' "$compose_file"
 }
 
+# Read and write ONE production configuration key.
+#
+# Why this exists. Operator scripts have to change pinned image references --
+# that is most of what a staged upgrade IS -- and until now there was no
+# surface for it: `config_set` is an internal shell function, `configure` is an
+# interactive wizard, and the config file is 0600 root. So an operator script
+# either reimplemented the atomic temp-and-rename that config_set already does
+# correctly, or told the operator to hand-edit a file at 2am. The first
+# duplicates the one piece of this codebase that MUST not be duplicated -- an
+# interrupted non-atomic write truncates the config, and load_cfg then falls
+# back to DEFAULTS where backup_target_default_enabled returns 1 for both
+# targets. The second is how a typo becomes an outage.
+#
+# Deliberately narrow:
+#   * one key at a time, so a half-applied multi-key change cannot happen;
+#   * the key must look like a configuration key, so a crafted name cannot
+#     inject shell into a file that gets sourced as root;
+#   * `get` prints the EFFECTIVE value -- after defaults are applied -- because
+#     that is the value compose will actually see, and the difference between
+#     "unset" and "unset but defaulted" has bitten this project before;
+#   * `get` on an unknown key exits 2, distinct from an empty value's 0, so a
+#     caller can tell "no such key" from "set to nothing".
+config_key_valid() {  # $1 = candidate key
+  # A config key, and nothing that could be read as anything else. The file is
+  # sourced by root; a key containing '=', '$', a backtick, a quote or
+  # whitespace would be a write primitive, not a setting.
+  [[ "$1" =~ ^[A-Z][A-Z0-9_]*$ ]]
+}
+
+# Prints the EFFECTIVE value -- after defaults are applied -- because that is
+# what compose will actually see, and the difference between "unset" and "unset
+# but defaulted" has bitten this project before. Exit 2 for an unknown key, so
+# a caller can tell "no such key" from "set to nothing" (exit 0, empty output).
+config_get_value() {  # $1 = key
+  local key="$1"
+  need_root
+  load_cfg
+  export_env_for_compose
+  if [[ -z "${!key+x}" ]]; then
+    printf '[domum-media] %s is not set and has no default.\n' "$key" >&2
+    return 2
+  fi
+  printf '%s\n' "${!key}"
+}
+
+# One key at a time, so a half-applied multi-key change cannot happen, and the
+# write goes through config_set -- the existing atomic temp-and-rename. That
+# atomicity must not be reimplemented: an interrupted non-atomic write
+# truncates the config, and load_cfg then falls back to DEFAULTS, where
+# backup_target_default_enabled returns 1 for BOTH targets.
+config_set_value() {  # $1 = key, $2 = value
+  local key="$1" value="$2"
+  need_root
+  load_cfg
+  local before="${!key-<unset>}"
+  config_set "$key" "$value"
+  # Read back and report. A `config set` that printed nothing would be
+  # indistinguishable from one that silently did nothing.
+  load_cfg
+  local after="${!key-<unset>}"
+  printf '[domum-media] %s: %s -> %s\n' "$key" "$before" "$after"
+  [[ "$after" == "$value" ]] \
+    || die "config set wrote '$value' but reading it back gives '$after'. The configuration was NOT changed as asked; inspect $CFG_FILE."
+}
+
+# Read and write ONE production configuration key.
+#
+# Why this exists. Operator scripts have to change pinned image references --
+# that is most of what a staged upgrade IS -- and until now there was no
+# surface for it: config_set is an internal shell function, `configure` is an
+# interactive wizard, and the config file is 0600 root. So an operator script
+# either reimplemented config_set's atomic write, or told the operator to
+# hand-edit a sourced-as-root file at 2am. The first duplicates the one piece
+# of this codebase that must not be duplicated; the second is how a typo
+# becomes an outage.
+config_cmd() {
+  local sub="${1:-}" key="${2:-}"
+  [[ "$sub" == "get" || "$sub" == "set" ]] \
+    || die "Usage: domum-media config {get <KEY>|set <KEY> <VALUE>}"
+  [[ -n "$key" ]] || die "Usage: domum-media config {get <KEY>|set <KEY> <VALUE>}"
+  config_key_valid "$key" \
+    || die "Refusing: '$key' is not a configuration key name (expected ^[A-Z][A-Z0-9_]*\$). The config is sourced as root, so a key is not free text."
+  case "$sub" in
+    get) config_get_value "$key" ;;
+    set)
+      (( $# >= 3 )) || die "Usage: domum-media config set <KEY> <VALUE>"
+      config_set_value "$key" "$3" ;;
+  esac
+}
+
 immich_refresh_bundle() {
   need_root
   load_cfg
@@ -15241,6 +15331,7 @@ state-pack-retention|storage prune-state-packs|storage_prune_state_packs
 state-capture-all|storage capture-all-state|storage_capture_all_state
 power-sample|power sample|power_sample_once
 power-status|power status|power_window_stats
+config-read-write|config set|config_set_value
 immichframe-readiness|doctor immichframe|doctor_immichframe
 immichframe-config-render|apply|render_immichframe_settings
 EOF
@@ -15663,6 +15754,7 @@ domum-media (domum-core-media)
 Usage:
   domum-media init
   domum-media configure
+  domum-media config {get <KEY>|set <KEY> <VALUE>}
   domum-media apply
   domum-media status [--counts]
   domum-media update
@@ -15779,6 +15871,7 @@ main() {
   case "$cmd" in
     init)      shift; init_host "$@" ;;
     configure) shift; configure_cmd "$@" ;;
+    config)    shift; config_cmd "$@" ;;
     apply)     shift; apply "$@" ;;
     status)    shift; status "$@" ;;
     update)    shift; repo_update "$@" ;;

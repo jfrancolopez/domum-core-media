@@ -113,6 +113,24 @@ fi
 [ -x "$CLI" ] || abort "not executable: $CLI"
 command -v jq >/dev/null 2>&1 || abort "jq is required"
 command -v docker >/dev/null 2>&1 || abort "docker is required"
+
+# CAPABILITY PREFLIGHT, before anything is measured or touched.
+#
+# This script's first draft called `storage path`, `storage snapshot`,
+# `storage rollback` and `config get` -- and the INSTALLED binary had none of
+# them. It would have failed at its first measurement, after printing a
+# confident banner. `capabilities --has` is the stable surface for exactly this
+# question: 0 supported, 1 absent, 2 token unknown.
+NEEDED_CAPS="config-read-write service-migration pre-upgrade-point archive-image"
+if ! "$CLI" capabilities >/dev/null 2>&1; then
+  abort "the installed CLI has no 'capabilities' command, so it predates everything this script needs. Deploy the current main first."
+fi
+MISSING=""
+for cap in $NEEDED_CAPS; do
+  "$CLI" capabilities --has "$cap" >/dev/null 2>&1 || MISSING="$MISSING $cap"
+done
+[ -z "$MISSING" ] || abort "the installed CLI is missing:$MISSING
+Deploy the current main first -- these capabilities ship with it. Nothing has been read or changed."
 [[ "$FROM" =~ ^[1-5]$ && "$TO" =~ ^[1-5]$ && "$FROM" -le "$TO" ]] \
   || abort "--from/--to must be 1..5 with from <= to"
 
@@ -121,10 +139,18 @@ command -v docker >/dev/null 2>&1 || abort "docker is required"
 # note this script wrote earlier: a resumable procedure that trusts its own
 # bookkeeping resumes into a state that is not there any more.
 # ---------------------------------------------------------------------------
-cfg_value() {  # $1 = key; prints the value the CLI will actually use
+cfg_value() {  # $1 = key; prints the EFFECTIVE value, defaults applied
   "$CLI" config get "$1" 2>/dev/null || true
 }
-immich_path()      { "$CLI" storage path immich 2>/dev/null || printf '/srv/data/immich'; }
+# There is no `storage path` subcommand -- the first draft of this script
+# invented four commands that do not exist, which is why the capability
+# preflight below now runs before anything else. The state root IS a config
+# key, so ask for that.
+immich_path() {
+  local root
+  root="$("$CLI" config get DOMUM_DATA_ROOT 2>/dev/null)" || root=""
+  printf '%s/immich' "${root:-/srv/data}"
+}
 # A Btrfs subvolume root always has inode 256. Checked that way rather than by
 # parsing `btrfs subvolume show`, which needs root and whose output has changed
 # format between versions.
@@ -205,10 +231,12 @@ if [ "$ROLLBACK_PLAN" -eq 1 ]; then
   Rollback is THREE things together, because the compose fragment and the
   database image are a matched pair (compose/photos/immich.yml says why):
 
-    1. the data        restore the newest pre-upgrade snapshot of
-                       $IMMICH_PATH
-                       sudo $CLI storage snapshots immich
-                       sudo $CLI storage rollback immich <snapshot>
+    1. the data        restore the newest pre-upgrade recovery point:
+                       sudo $CLI rollback list
+                       sudo $CLI rollback show <id>
+                       sudo $CLI rollback apply <id> --dry-run
+                       sudo $CLI rollback apply <id>
+                       (or, for the newest Immich point: sudo $CLI immich rollback)
     2. the revision    the fragment must match the image:
                        git -C /opt/domum-core-media checkout <pre-upgrade sha>
     3. the image pins  sudo $CLI config set IMMICH_SERVER_IMAGE '$SERVER_V2'
@@ -304,11 +332,26 @@ if [ "$FROM" -le 3 ] && [ "$TO" -ge 3 ]; then
     esac
     [ "$SUBVOL" -eq 1 ] \
       || gate_abort "stage 3 refused: $IMMICH_PATH is not a subvolume, so no snapshot can be taken and this stage would be unrecoverable. Run stage 1 first."
-    say "Taking a fresh backup and a snapshot FIRST, before any mutation."
-    run "$CLI" backup run --service immich \
-      || abort "stage 3: the pre-migration backup failed. Nothing has been changed. Fix the backup before migrating a database."
-    run "$CLI" storage snapshot immich pre-vectorchord \
-      || abort "stage 3: could not snapshot before the migration. Nothing has been changed."
+    say "A fresh backup and a recovery point FIRST, before any mutation."
+    # `backup run --service` does not exist either. The nightly backup is its
+    # own binary, and whether a recent one SUCCEEDED is the question that
+    # matters -- a backup taken now by this script would be the same backup the
+    # timer takes, and triggering one is not evidence it worked.
+    if [ -r /var/log/domum-media/last-success ]; then
+      LAST_OK="$(cat /var/log/domum-media/last-success 2>/dev/null || true)"
+      say "last successful backup: ${LAST_OK:-unreadable}"
+    else
+      LAST_OK=""
+      say "last successful backup: /var/log/domum-media/last-success is unreadable"
+    fi
+    if [ -z "$LAST_OK" ]; then
+      gate_abort "stage 3 refused: no recorded successful backup. Run /usr/local/bin/domum-media-backup and confirm it succeeds before migrating a database."
+    fi
+    # `storage pre-upgrade-point` is the purpose-built one: it snapshots AND
+    # binds the image identity that wrote the state, which is what a rollback
+    # needs. `snapshot create` is fleet-wide and records no image.
+    run "$CLI" storage pre-upgrade-point immich --archive-image \
+      || abort "stage 3: could not create a pre-upgrade recovery point. Nothing has been changed."
     say "Switching the database image to the DUAL image -- VectorChord AND"
     say "pgvecto.rs. Both, because Immich reads the old columns with pgvecto.rs"
     say "and writes the new ones with VectorChord, in one startup."
@@ -350,8 +393,8 @@ if [ "$FROM" -le 4 ] && [ "$TO" -ge 4 ]; then
       esac
       [ "$SUBVOL" -eq 1 ] \
         || gate_abort "stage 4 refused: no snapshot is possible. Run stage 1 first."
-      run "$CLI" storage snapshot immich pre-immich-v3 \
-        || abort "stage 4: could not snapshot before the application upgrade. Nothing has been changed."
+      run "$CLI" storage pre-upgrade-point immich --archive-image \
+        || abort "stage 4: could not create a pre-upgrade recovery point. Nothing has been changed."
       run "$CLI" config set IMMICH_SERVER_IMAGE "$SERVER_V3" || abort "stage 4: could not set the server image"
       run "$CLI" config set IMMICH_MACHINE_LEARNING_IMAGE "$ML_V3" || abort "stage 4: could not set the machine-learning image"
       run "$CLI" apply || abort "stage 4: apply failed. Snapshot 'pre-immich-v3' is the rollback point."

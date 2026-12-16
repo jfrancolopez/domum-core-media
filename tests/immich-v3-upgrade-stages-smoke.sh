@@ -81,7 +81,7 @@ drive() {  # every remaining arg goes to the script; env set by the caller
   timeout 120 bash "$SCRIPT" "$@" 2>&1
 }
 calls()      { cat "$TMP/calls.txt" 2>/dev/null; }
-mutations()  { calls | grep -vE '^config get|^storage path' || true; }
+mutations()  { calls | grep -vE '^config get |^capabilities$|^capabilities --has ' || true; }
 reset()      { : > "$TMP/calls.txt"; }
 
 # ---------------------------------------------------------------------------
@@ -163,6 +163,69 @@ while IFS= read -r line; do
   esac
 done < <(grep -nE '^\s*(say|abort|gate_abort|plan|head2) "' "$SCRIPT")
 ok "every say/abort/plan message is backtick-free"
+
+# ---------------------------------------------------------------------------
+sect "6b. EVERY CLI command an operator script invokes actually exists"
+# ---------------------------------------------------------------------------
+# The defect this section exists for, found by hand after the script was
+# already written: its first draft called `storage path`, `storage snapshot`,
+# `storage rollback`, `storage snapshots` and `config get`, and the installed
+# binary had NONE of them. bash -n passed, shellcheck passed, and the script
+# would have died at its first measurement after printing a confident banner.
+#
+# Scanned across every operator script, not just this one, because the mistake
+# is not specific to it.
+CLI_REAL="$REPO_ROOT/bin/domum-media"
+checked=0
+for script in "$REPO_ROOT"/operator/*.sh; do
+  while IFS= read -r invocation; do
+    [[ -n "$invocation" ]] || continue
+    # Drive the real CLI with those words and no others. A command that exists
+    # answers with its own usage, a root demand, or does something; one that
+    # does NOT exist falls through to the top-level banner.
+    out="$(bash "$CLI_REAL" $invocation 2>&1)"
+    out="${out%%$'\n'*}"
+    case "$out" in
+      *"domum-media (domum-core-media)"*)
+        fail "6b: $(basename "$script") invokes '$invocation', which the CLI does not dispatch -- it fell through to the top-level usage banner. This is the defect that shipped once already." ;;
+    esac
+    checked=$((checked + 1))
+  done < <(grep -oE '"\$CLI" [a-z][a-z-]*( [a-z][a-z-]*)?' "$script" \
+             | sed 's/"\$CLI" //' \
+             | grep -vE '^(capabilities|in)$' \
+             | sort -u)
+done
+(( checked > 0 )) || fail "6b: scanned no invocations, so this section proves nothing"
+ok "$checked distinct CLI invocation(s) across operator/ all dispatch"
+
+# ---------------------------------------------------------------------------
+sect "6c. the capability preflight refuses an older installed CLI"
+# ---------------------------------------------------------------------------
+# `config-read-write` ships with the current main and the deployed binary does
+# not have it (measured: --has returns 2, token unknown). The script must say
+# so and stop, not discover it three stages in.
+cat > "$TMP/bin/old-cli" <<'OLDCLI'
+#!/usr/bin/env bash
+if [ "$1" = "capabilities" ]; then
+  [ "$2" = "--has" ] || { echo "service-migration"; exit 0; }
+  case "$3" in
+    config-read-write) exit 2 ;;
+    *) exit 0 ;;
+  esac
+fi
+exit 0
+OLDCLI
+chmod +x "$TMP/bin/old-cli"
+out="$(FAKE_CALLS="$TMP/calls.txt" DOMUM_IMMICH_REHEARSAL=1 \
+       DOMUM_IMMICH_CLI="$TMP/bin/old-cli" PATH="$TMP/bin:$PATH" \
+       timeout 60 bash "$SCRIPT" 2>&1)"
+grep -q 'missing' <<< "$out" \
+  || fail "6c: the preflight did not refuse a CLI lacking config-read-write: $out"
+grep -q 'config-read-write' <<< "$out" \
+  || fail "6c: it refused but did not name the missing capability: $out"
+grep -qi 'Deploy the current main first' <<< "$out" \
+  || fail "6c: it refused but did not say what to do about it: $out"
+ok "names the missing capability and what to do, before measuring anything"
 
 # ---------------------------------------------------------------------------
 sect "7. the script's digests match the repository's"
