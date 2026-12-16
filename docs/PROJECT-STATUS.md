@@ -131,6 +131,46 @@ unprivileged session can prove:
   recovery pack is proven *intact*; none is proven *recoverable*. This is the
   single largest residual risk and it is unchanged by this session.
 
+### Immich 2.7.5 -> v3.4.2: prepared and staged, not deployed
+
+Immich **v3.0.0 removed pgvecto.rs**, and this database still uses it. The
+migration to VectorChord is performed by Immich at startup and only by a version
+that still understands pgvecto.rs, so the upgrade cannot be one step:
+
+1. database image first, **while still on 2.7.5**, and let 2.7.5 reindex;
+2. only then the application.
+
+`docker compose pull && up -d` does both at once and lands a v3 server on a
+database it refuses to open.
+
+Measured first, and two of the measurements decided the shape of the work:
+
+* **`/srv/data/immich` is inode 273 -- an ordinary directory, not a subvolume.**
+  No snapshot of Immich can be taken, so there is no rollback. This is why
+  `immich upgrade` refuses today, and it is right to. Stage 1 fixes it with the
+  repository's existing `migrate-subvolume`: a reflink copy, so the 229 GB
+  library is shared rather than duplicated, and the original is preserved.
+* **`smart_search`, `face_search`, `person` and `asset_face` are all 0 rows**
+  against 26,388 assets. Machine learning has produced nothing. That makes the
+  reindex trivial, and it is a standing finding this upgrade does not fix.
+
+Also measured: PostgreSQL **14.17**, and v3 supports `>= 14, < 20` -- **no
+Postgres major upgrade is needed**. The N100 is x86-64-v3 and v3 requires v2 or
+higher. 212 MB database, 229 GB library, 698 GB free.
+
+Shipped in `c04c193`: a five-stage operator script whose stage 4 refuses a
+pgvecto.rs database, two new suites, a runbook, and `:release` removed from
+every Immich image in favour of tag + digest -- it resolved to v2.7.5 here while
+**v4.0.0-rc.2** already existed upstream.
+
+One more coupling is now explicit: the database image and the compose fragment
+are a **matched pair**. The immich-app image ships its own `postgresql.conf` and
+a `command:` block would replace the Cmd that loads it, so
+`shared_preload_libraries` would never be set -- "no vector extension found",
+caused by three lines of YAML. The old pgvecto.rs image requires exactly the
+block the new one forbids. So **rollback is snapshot + checkout revision + image
+pin, all three**, and `--rollback-plan` says why.
+
 ### ImmichFrame: implemented, not deployed, and currently unusable
 
 The integration is complete and tested; the application cannot show photos
