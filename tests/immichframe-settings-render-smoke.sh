@@ -282,6 +282,52 @@ grep -q 'ShowClockTypo' <<< "$out" || fail "10: the refusal does not name the of
 ok "killed: the unknown key is named and refused before anything is written"
 
 # ---------------------------------------------------------------------------
+sect "10b. a HEALTHY container with an EMPTY slideshow is reported, not hidden"
+# ---------------------------------------------------------------------------
+# The container healthcheck asks /api/Config, which proves only that the app
+# answers. The SERVICES section of the weekly report counts the frame among
+# "healthcheck passing", so without checkup_immichframe the report would say
+# healthy about a frame showing nothing.
+probe_checkup() {  # $1 = what /api/Asset returns
+  bash -c "
+set -uo pipefail
+SECRETS_DIR='$TMP/secrets'
+source '$CLI' >/dev/null 2>&1
+SECRETS_DIR='$TMP/secrets'
+ENABLE_IMMICHFRAME=1
+IMMICHFRAME_CONFIG_DIR='$TMP/secrets/immichframe'
+checkup_add() { echo \"\$1: \$2\"; }
+cmd_exists() { [[ \"\$1\" == docker ]]; }
+container_exists() { return 0; }
+container_status_summary() { echo healthy; }
+immichframe_exec_http() { case \"\$1\" in *api/Asset) printf '%s' '$1';; *) printf '%s' '{\"major\":2,\"minor\":7,\"patch\":5}';; esac; }
+checkup_immichframe
+" 2>&1
+}
+reset_fixture
+render "IMMICHFRAME_ALBUMS='$ALBUM_A'" >/dev/null
+out="$(probe_checkup '[{"id":"x"}]')"
+grep -q '^healthy: ImmichFrame is serving photos' <<< "$out" \
+  || fail "10b: a working frame was not reported healthy: $out"
+out="$(probe_checkup '')"
+grep -q '^warning: ImmichFrame answers its own API but returned NO photos' <<< "$out" \
+  || fail "10b: an empty slideshow produced no warning: $out"
+grep -q 'healthy:' <<< "$out" && fail "10b: an empty slideshow still emitted a healthy line: $out"
+grep -q 'requires v3.3.0' <<< "$out" \
+  || fail "10b: the warning does not state the version requirement that explains it: $out"
+out="$(probe_checkup '[]')"
+grep -q '^warning:' <<< "$out" \
+  || fail "10b: an EMPTY asset array is not photos and must warn: $out"
+# And a missing configuration must be an ACTION, not a warning nobody can act on.
+rm -f "$SETTINGS"
+out="$(probe_checkup '[{"id":"x"}]')"
+grep -q '^warning: ImmichFrame is enabled but its configuration has not been rendered' <<< "$out" \
+  || fail "10b: an unrendered configuration was not reported: $out"
+grep -q '^action: sudo domum-media apply' <<< "$out" \
+  || fail "10b: the unrendered configuration carries no action: $out"
+ok "serving -> healthy; empty, [] or unconfigured -> warning or action, never healthy"
+
+# ---------------------------------------------------------------------------
 sect "11. bin/ was not written"
 # ---------------------------------------------------------------------------
 cmp -s "$CLI" "$PRISTINE" || fail "11: the tracked CLI was modified in place"
