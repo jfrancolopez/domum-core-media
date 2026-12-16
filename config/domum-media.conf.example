@@ -242,10 +242,21 @@ IMMICH_BUNDLE_ROLLBACK_ENABLED=1  # inert-audit: nothing reads it; rollback foll
 
 # These image refs are managed automatically by the bundle manager after each
 # successful bundle apply. Do not edit them manually.
-IMMICH_SERVER_IMAGE=ghcr.io/immich-app/immich-server:release
-IMMICH_MACHINE_LEARNING_IMAGE=ghcr.io/immich-app/immich-machine-learning:release
+#
+# PINNED BY TAG AND DIGEST. `:release` used to be here and is a floating tag:
+# on 2026-12-15 it resolved to v2.7.5 on this host while v4.0.0-rc.2 already
+# existed upstream, so the next pull would have crossed a major version -- and
+# the pgvecto.rs removal -- with no decision and no snapshot. Not on the
+# application that owns the photographs.
+#
+# The postgres image carries BOTH VectorChord and pgvecto.rs. A fresh database
+# needs only VectorChord, but a disaster-recovery restore of any backup written
+# before the migration lands vectors.vector columns that only an image with
+# both extensions can open and convert.
+IMMICH_SERVER_IMAGE=ghcr.io/immich-app/immich-server:v3.4.2@sha256:fc880c1bf665b4aab1e74c15e56ab871225989cd546536e6b77e771869af06bd
+IMMICH_MACHINE_LEARNING_IMAGE=ghcr.io/immich-app/immich-machine-learning:v3.4.2@sha256:739405742a79bd7447227c553bb62ed5491aa36acf00bc667af7f9c93b6fae91
 IMMICH_REDIS_IMAGE=docker.io/redis:6.2-alpine
-IMMICH_POSTGRES_IMAGE=tensorchord/pgvecto-rs:pg14-v0.2.0
+IMMICH_POSTGRES_IMAGE=ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23
 
 # Immich Postgres credentials. Real values live in
 # /etc/domum-core-media/secrets/{immich_db_password,immich_jwt_secret}

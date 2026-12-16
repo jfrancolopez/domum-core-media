@@ -302,6 +302,12 @@ jobs:
       - name: Certificate expiry smoke test
         run: tests/certificate-expiry-smoke.sh
 
+      - name: Immich postgres contract smoke test
+        run: tests/immich-postgres-contract-smoke.sh
+
+      - name: Immich v3 upgrade stage-gating smoke test
+        run: tests/immich-v3-upgrade-stages-smoke.sh
+
       - name: ImmichFrame container contract smoke test
         run: tests/immichframe-compose-smoke.sh
 

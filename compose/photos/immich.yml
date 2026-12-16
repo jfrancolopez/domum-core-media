@@ -66,29 +66,45 @@ services:
       POSTGRES_INITDB_ARGS: "--data-checksums"
     volumes:
       - /srv/data/immich/postgres:/var/lib/postgresql/data
-    healthcheck:
-      test:
-        - CMD
-        - pg_isready
-        - -U
-        - ${IMMICH_DB_USERNAME:-postgres}
-        - -d
-        - ${IMMICH_DB_DATABASE_NAME:-immich}
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    command:
-      - postgres
-      - -c
-      - shared_preload_libraries=vectors.so
-      - -c
-      - search_path="$$user", public, vectors
-      - -c
-      - logging_collector=on
-      - -c
-      - max_wal_size=2GB
-      - -c
-      - shared_buffers=512MB
+    # NO healthcheck and NO command HERE, AND THAT IS LOAD-BEARING.
+    #
+    # ghcr.io/immich-app/postgres ships both, and overriding either one breaks
+    # the database in a way that looks like a configuration problem.
+    #
+    #   Cmd:         postgres -c config_file=/etc/postgresql/postgresql.conf
+    #   Entrypoint:  immich-docker-entrypoint.sh, which copies
+    #                /var/postgresql-conf-tpl/postgresql.${DB_STORAGE_TYPE}.conf
+    #                into that path at startup
+    #   Healthcheck: /usr/local/bin/healthcheck.sh
+    #
+    # A `command:` block REPLACES that Cmd, so `config_file=` is lost, so the
+    # conf is never read, so `shared_preload_libraries` is never set -- and
+    # that setting is the only reason the vector extensions load at all. The
+    # symptom would be "no vector extension found", and the cause would be
+    # three lines of YAML here. Measured from the image 2026-12-15.
+    #
+    # Nothing is lost by dropping our old block. The image's SSD template sets
+    # shared_preload_libraries = 'vchord.so, vectors.so' -- BOTH, which is what
+    # makes an in-place pgvecto.rs -> VectorChord migration possible at all --
+    # the same search_path we set, shared_buffers = 512MB (identical to ours),
+    # max_wal_size = 5GB (ours was 2GB), plus wal_compression, work_mem,
+    # autovacuum and I/O tuning we never had. The one setting not carried over
+    # is logging_collector=on, deliberately: without it postgres logs to
+    # stderr, where Docker's json-file driver captures it under the size limits
+    # this project already declares, instead of writing unrotated files inside
+    # PGDATA.
+    #
+    # For host-specific tuning the image reads $PGDATA/postgresql.override.conf
+    # via include_if_exists. Use that, never a `command:` block.
+    #
+    # THE IMAGE AND THIS FRAGMENT ARE COUPLED. The pgvecto.rs image
+    # (tensorchord/pgvecto-rs:pg14-v0.2.0) has no conf of its own and REQUIRES
+    # the block that used to be here. So a rollback is not "re-pin the old
+    # image": it is snapshot + checkout revision + image pin, all three
+    # together. tests/immich-postgres-contract-smoke.sh asserts the pairing so
+    # it cannot drift silently, and
+    # operator/domum-media-immich-v3-upgrade.sh refuses to run a mismatched
+    # pair.
 
 networks:
   domum-proxy:
