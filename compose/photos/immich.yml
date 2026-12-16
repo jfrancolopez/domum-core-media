@@ -23,6 +23,41 @@ services:
       DB_DATABASE_NAME: ${IMMICH_DB_DATABASE_NAME:-immich}
       REDIS_HOSTNAME: immich_redis
       JWT_SECRET: ${IMMICH_JWT_SECRET:?IMMICH_JWT_SECRET is required}
+      # WITHOUT THIS LINE, MACHINE LEARNING SILENTLY DOES NOTHING.
+      #
+      # Immich's built-in default is the hostname from UPSTREAM's compose file:
+      #
+      #   urls: [process.env.IMMICH_MACHINE_LEARNING_URL
+      #          || 'http://immich-machine-learning:3003']
+      #
+      # read from the running v2.7.5 image (server/dist/config.js) and from the
+      # v3.4.2 image (server/dist/dtos/config.dto.js). Upstream names that
+      # service with HYPHENS. This deployment names every container with
+      # UNDERSCORES, so `immich-machine-learning` resolves to nothing on
+      # domum-internal and every inference request fails at DNS.
+      #
+      # Measured on this host, 2026-12-16, before this line existed:
+      #
+      #   immich_server -> getent hosts immich-machine-learning : NO SUCH HOST
+      #   immich_server -> getent hosts immich_machine_learning : resolves
+      #     (the container's domum-internal address; not written here because
+      #      tests/identifier-audit.py rejects address literals, and it caught
+      #      this comment's first draft)
+      #   server log: Machine learning request to
+      #     "http://immich-machine-learning:3003" failed: fetch failed
+      #   26,272 smartSearch and 26,272 faceDetection jobs enqueued;
+      #   smart_search, face_search, person, asset_face ALL 0 rows against
+      #   26,388 assets; the machine-learning container's ENTIRE log for three
+      #   weeks was 22 lines of startup and not one request.
+      #
+      # Nothing reported this. Every container was "healthy" throughout: the
+      # machine-learning service was up and answering its own healthcheck, and
+      # the server treats an unreachable model server as a per-job warning.
+      # So this is set EXPLICITLY, exactly as DB_HOSTNAME and REDIS_HOSTNAME
+      # above are -- the only cross-service reference that was left to a
+      # default is the only one that was wrong. The host must stay equal to
+      # immich_machine_learning's container_name; a test asserts that coupling.
+      IMMICH_MACHINE_LEARNING_URL: http://immich_machine_learning:3003
     labels:
       - traefik.enable=true
       - traefik.docker.network=domum-proxy

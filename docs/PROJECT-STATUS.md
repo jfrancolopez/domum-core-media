@@ -31,19 +31,19 @@ git rev-list --count $(git -C /opt/domum-core-media rev-parse HEAD)..origin/main
 
 | | value | measured |
 |---|---|---|
-| `origin/main` | `f0f7e92` | 2026-12-15 |
-| production checkout | **`07196f4`** -- **five commits behind `main`**. Clean working tree. The gap is this session's review work: `a362858` (ImmichFrame, disabled by default), `f512d19`, `1656ec6`, `be6e3e6`, `f0f7e92`. None of it changes a running container's image | 2026-12-15 |
-| installed binaries | `domum-media` `8808f67e5566`, `domum-media-backup` `495f7a039802`, `domum-media-report` `14a5f7334adf` -- each **byte-identical** to the production checkout AND to the development checkout, verified by sha256 unprivileged. No drift | 2026-12-15 |
+| `origin/main` | `899a8c0` (plus this commit) | 2026-12-16 |
+| production checkout | **`899a8c0`** -- deployed by the operator on 2026-12-16 and verified afterwards: all five installed files byte-match the checkout and the four capability tokens the upgrade script preflights all answer 0. Clean working tree | 2026-12-16 |
+| installed binaries | `domum-media` **`774b17f136eb`**, `domum-media-backup` `495f7a039802`, `domum-media-report` `14a5f7334adf` -- each **byte-identical** to the production checkout, verified by sha256 unprivileged. No drift | 2026-12-16 |
 | CI on `main` | green on `a362858`, `f512d19` (runs 49704412760, 49704794509). `1656ec6` failed on a FLAKY fixture, not on the code: the ImmichFrame probe test chose its port with `RANDOM` and collided, reporting the collision as "the probe REJECTED a real JSON body". Fixed in `f0f7e92`; the kernel now assigns the port | 2026-12-16 |
 | open pull requests | none | 2026-12-15 |
 | development worktrees | one: the primary checkout, on `main` | 2026-12-15 |
-| **host kernel** | **running 6.12.118, installed 6.12.121** -- `/var/run/reboot-required` has been present since **2026-12-09**. Six days of kernel fixes are installed and inactive | 2026-12-15 |
+| host kernel | **6.12.121+deb13-amd64 running**; `/var/run/reboot-required` is gone. Rebooted by the operator 2026-12-16 16:13 EST; no failed units afterwards | 2026-12-16 |
 | Immich | **v2.7.5**, installed 2026-06-09 and never upgraded (`/api/server/version`) | 2026-12-15 |
-| containers | 14 running. **No privileged container, no added capability, `no-new-privileges:true` on all 14** | 2026-12-15 |
+| containers | **12 running** after the reboot, not 14: the two Aurral experiment containers exited 0 and did not return, which is correct -- they carry no restart policy and must not run without their firewall protection. No privileged container, no added capability | 2026-12-16 |
 | certificates | nine routes at **68--87 days**, every one `Verify return code: 0 (ok)` against the live listener with `-verify_hostname`. `frame.ladomum.com` correctly serves Traefik's DEFAULT certificate -- no router exists for it yet | 2026-12-15 |
 | last backup | `domum-media-backup.service` exited **0/SUCCESS** 2026-12-15 02:41; `/var/log/domum-media/last-success` agrees. Single restic target, `cloud`, SFTP to Hetzner. **Exit 0 is not recoverability** -- see section 2z | 2026-12-15 |
 | systemd | **no failed units**; `domum-media-image-refresh.timer` correctly `disabled` | 2026-12-15 |
-| storage | btrfs `/srv/data` 931.5 GiB with **697 GiB free**; `/` 452 G with 357 G free. Last scrub 2026-12-06, next 2027-01-03 | 2026-12-15 |
+| storage | btrfs `/srv/data` 932 G with **698 G free**; `/` 452 G with 354 G free. Last scrub 2026-12-06, next 2027-01-03 | 2026-12-16 |
 
 ---
 
@@ -130,6 +130,52 @@ unprivileged session can prove:
   holds only the age PUBLIC key, so it cannot decrypt what it writes. Every
   recovery pack is proven *intact*; none is proven *recoverable*. This is the
   single largest residual risk and it is unchanged by this session.
+
+### Machine learning never ran, because the hostname did not exist (2026-12-16)
+
+The 2026-12-15 review recorded that `smart_search`, `face_search`, `person` and
+`asset_face` were all **0 rows** against 26,388 assets and could not say why.
+The cause is now measured, and it is one line of configuration.
+
+Immich defaults its model-server URL to UPSTREAM's service name, which uses
+hyphens. Read out of the images themselves rather than from documentation --
+`server/dist/config.js` in the running v2.7.5 image, and
+`server/dist/dtos/config.dto.js` in the v3.4.2 image -- both say:
+
+    urls: [process.env.IMMICH_MACHINE_LEARNING_URL
+           || 'http://immich-machine-learning:3003']
+
+This deployment names every container with UNDERSCORES. So, from inside
+`immich_server`, `immich-machine-learning` is **NO SUCH HOST** while
+`immich_machine_learning` resolves. Three independent measurements agree:
+
+* the server's own log -- `Machine learning request to
+  "http://immich-machine-learning:3003" failed: fetch failed`, then
+  `Machine learning server became unhealthy`;
+* BullMQ's `:id` counters in Redis -- **26,272** `smartSearch` and **26,272**
+  `faceDetection` jobs enqueued, queues now empty, nothing paused;
+* the machine-learning container's **entire log** from 2026-11-25 to
+  2026-12-16: **22 lines of startup and not one request**.
+
+The fix is `IMMICH_MACHINE_LEARNING_URL: http://immich_machine_learning:3003`
+on `immich_server`, set explicitly exactly as `DB_HOSTNAME` and
+`REDIS_HOSTNAME` beside it already are. The only cross-service reference that
+had been left to a default was the only one that was wrong.
+`tests/immich-ml-url-contract-smoke.sh` asserts the URL's host equals
+`immich_machine_learning`'s `container_name`, so renaming either side fails.
+
+**The monitoring finding matters more than the fix.** For three weeks every
+container reported healthy and nothing was wrong anywhere an operator would
+look. `immich_machine_learning` passes its own healthcheck while serving
+nobody, and the server treats an unreachable model server as a per-job warning.
+A healthy container is not a reached container, and no check in this repository
+asks whether a dependency is actually being used.
+
+It is **repository-only**. Applying it recreates `immich_server`, so it belongs
+in the same window as the Immich v3 upgrade, which recreates it anyway. The
+26,388-asset backfill should then run ONCE, on v3.
+
+---
 
 ### Immich 2.7.5 -> v3.4.2: prepared and staged, not deployed
 

@@ -308,6 +308,9 @@ jobs:
       - name: Immich v3 upgrade stage-gating smoke test
         run: tests/immich-v3-upgrade-stages-smoke.sh
 
+      - name: Immich machine-learning URL contract smoke test
+        run: tests/immich-ml-url-contract-smoke.sh
+
       - name: ImmichFrame container contract smoke test
         run: tests/immichframe-compose-smoke.sh
 
