@@ -785,6 +785,21 @@ converge_local_installation() {
   install -m 0755 "$DOMUM_DIR/bin/domum-media-backup" /usr/local/bin/domum-media-backup
   install -D -m 0755 "$DOMUM_DIR/bin/domum-media-report" /usr/local/lib/domum-media/domum-media-report
   install -D -m 0644 "$DOMUM_DIR/logrotate/domum-media" /etc/logrotate.d/domum-media
+  # logrotate's `create 0640` sets the mode of the file it CREATES. It does not
+  # touch copies that were already rotated, so the config's claim that
+  # "rotation is the point at which permissions are corrected" did not reach
+  # them: measured 2026-12-15, backup.log.12.gz and dr-reminder.log.2.gz were
+  # still 0644 from before that config existed, and backup.log.12.gz contains
+  # the restic repository URL -- the very thing the config says must not be
+  # world-readable. Corrected here, where root already is, rather than left to
+  # a mechanism that cannot do it. Idempotent: a file already at 0640 is
+  # untouched.
+  local _stale_log
+  while IFS= read -r _stale_log; do
+    [[ -n "$_stale_log" ]] || continue
+    chmod 0640 -- "$_stale_log" && echo "[domum-media] tightened $_stale_log to 0640"
+  done < <(find /var/log/domum-media -maxdepth 1 -type f \
+    ! -name 'last-success' -perm /0044 2>/dev/null || true)
   install -m 0644 "$DOMUM_DIR"/systemd/*.service /etc/systemd/system/
   install -m 0644 "$DOMUM_DIR"/systemd/*.timer /etc/systemd/system/
   # Drop-ins for units this project does not own. Currently one: docker.service
@@ -9128,6 +9143,9 @@ checkup_collect_all() {
   # Whether containers can resolve anything externally. Nothing watched this,
   # and it silently blocked certificate issuance AND renewal.
   checkup_container_dns
+  # And the measurement that stale DNS was only a proxy for: what Traefik
+  # actually serves for each routed hostname, and how long it is still valid.
+  checkup_certificates
   # Whether a warranted alert can leave the host at all. Last, because it is
   # the check that decides whether any of the above would ever be seen.
   checkup_notification_path
@@ -9433,6 +9451,162 @@ validate_immich_runtime_env() {
   immich_runtime_env_summary
 }
 
+# ---- TLS: what a browser actually gets ------------------------------------
+#
+# ONE list of the hostnames this installation routes, so the `doctor traefik`
+# listing and the certificate check cannot disagree about the subject --
+# the repository's "two copies of a fact is one fact" rule. Each line is
+# <service>|<hostname>. tests/route-hostnames-smoke.sh pins these literals
+# against the compose labels.
+managed_route_hosts() {
+  local -a hosts=()
+  hosts+=("dashboard|${TRAEFIK_DASHBOARD_HOST:-}")
+  [[ "${ENABLE_JELLYFIN:-0}" == "1" ]]    && hosts+=("jellyfin|${JELLYFIN_HOST:-}")
+  [[ "${ENABLE_PLEX:-0}" == "1" ]]        && hosts+=("plex|${PLEX_HOST:-}")
+  [[ "${ENABLE_NAVIDROME:-0}" == "1" ]]   && hosts+=("navidrome|${NAVIDROME_HOST:-}")
+  [[ "${ENABLE_CALIBRE_WEB:-0}" == "1" ]] && hosts+=("calibre-web|${CALIBRE_WEB_HOST:-}")
+  [[ "${ENABLE_KAVITA:-0}" == "1" ]]      && hosts+=("kavita|${KAVITA_HOST:-}")
+  # status-media, not status: the compose label is
+  # Host(`status-media.${DOMUM_DOMAIN}`). This listing told the operator the
+  # wrong hostname, which is a report naming the wrong subject -- and it is
+  # the listing they would have used to notice that status-media has no DNS
+  # record. tests/route-hostnames-smoke.sh pins it against the label.
+  [[ "${ENABLE_UPTIME_KUMA:-0}" == "1" ]] && hosts+=("uptime-kuma|status-media.${DOMUM_DOMAIN:-}")
+  [[ "${ENABLE_IMMICH:-0}" == "1" ]]      && hosts+=("immich|photos.${DOMUM_DOMAIN:-}")
+  [[ "${ENABLE_IMMICHFRAME:-0}" == "1" ]] && hosts+=("immichframe|${IMMICHFRAME_HOST:-}")
+  printf '%s\n' "${hosts[@]}"
+}
+
+# Measure one hostname's served certificate. Prints  <days>|<verify>|<subject>,
+# where days is the whole days until notAfter (negative when expired), verify is
+# openssl's verification code (0 = trusted) and subject is the certificate's
+# subject line. Returns 1 when nothing could be measured, so "could not tell"
+# can never be rendered as a pass.
+#
+# The connection is to the LOCAL listener with SNI set, not to the public name:
+# this measures what Traefik serves for that hostname, which is a different
+# question from whether DNS points here (doctor_immichframe answers that one)
+# and does not depend on the resolver being correct.
+tls_probe_host() {  # $1 = hostname
+  local host="$1" addr="${DOMUM_TLS_PROBE_ADDR:-127.0.0.1:443}" raw cert end verify subject
+  [[ -n "$host" ]] || return 1
+  cmd_exists openssl || return 1
+  local -a extra=()
+  # Only for tests: a fixture CA, so a generated certificate can be TRUSTED and
+  # the "valid but expiring" classification is reachable without a real CA.
+  [[ -n "${DOMUM_TLS_PROBE_CAFILE:-}" ]] && extra+=(-CAfile "${DOMUM_TLS_PROBE_CAFILE}")
+  # </dev/null, not `printf | openssl`: a pipeline under pipefail reports the
+  # left side's status, and this function must distinguish "openssl failed"
+  # from "the handshake was refused".
+  raw="$(timeout 15 openssl s_client -connect "$addr" -servername "$host" \
+    -verify_hostname "$host" "${extra[@]}" </dev/null 2>&1 || true)"
+  [[ -n "$raw" ]] || return 1
+  cert="$(openssl x509 -noout -enddate -subject <<< "$raw" 2>/dev/null || true)"
+  [[ -n "$cert" ]] || return 1
+  end="$(sed -n 's/^notAfter=//p' <<< "$cert")"
+  [[ -n "$end" ]] || return 1
+  subject="$(sed -n 's/^subject=//p' <<< "$cert")"
+  verify="$(sed -n 's/^Verify return code: \([0-9][0-9]*\).*/\1/p' <<< "$raw" | tail -n 1)"
+  [[ -n "$verify" ]] || verify="unknown"
+  local end_epoch now
+  end_epoch="$(date -d "$end" +%s 2>/dev/null || true)"
+  [[ "$end_epoch" =~ ^-?[0-9]+$ ]] || return 1
+  now="$(date +%s)"
+  printf '%s|%s|%s' "$(( (end_epoch - now) / 86400 ))" "$verify" "$subject"
+}
+
+# Classify one measurement. Pure: no network, no clock, no files -- so every
+# branch is drivable from a test, which is the half that a live probe cannot be.
+# Prints  <severity>|<explanation>  where severity is critical|warning|healthy.
+#
+# NEVER allow-list the issuer. Let's Encrypt's intermediate common name is
+# "YR1"/"YR2" today and was "R3"/"E1" before that, so a list of acceptable
+# names goes stale and then condemns a perfectly good certificate. Trust is
+# openssl's verdict; the one certificate identified BY NAME is Traefik's
+# self-signed default, because that is a distinct failure -- it means no router
+# matched the hostname, or issuance never happened, and acme.json cannot show
+# it at all.
+tls_cert_verdict() {  # $1 = days, $2 = verify code, $3 = subject
+  local days="$1" verify="$2" subject="$3"
+  if [[ "$subject" == *"TRAEFIK DEFAULT CERT"* ]]; then
+    printf 'critical|is served Traefik'"'"'s self-signed DEFAULT certificate, so a browser refuses it: either no router matches that hostname or certificate issuance never happened'
+    return 0
+  fi
+  if [[ ! "$days" =~ ^-?[0-9]+$ ]]; then
+    printf 'warning|has an expiry date that could not be read, so its validity is UNKNOWN'
+    return 0
+  fi
+  if (( days < 0 )); then
+    printf 'critical|EXPIRED %s day(s) ago' "$(( -days ))"
+    return 0
+  fi
+  if [[ "$verify" != "0" ]]; then
+    printf 'critical|is not TRUSTED (openssl verification code %s), so a browser refuses it without -k' "$verify"
+    return 0
+  fi
+  if (( days < 7 )); then
+    printf 'critical|expires in %s day(s) and renewal has not happened' "$days"
+    return 0
+  fi
+  # Let's Encrypt certificates are 90 days and Traefik renews at 30 days
+  # remaining. Under 21 means at least one renewal window has already been
+  # missed -- so this is a report about RENEWAL, not about expiry.
+  if (( days < 21 )); then
+    printf 'warning|expires in %s day(s): renewal should already have happened at 30 days, so it has failed at least once' "$days"
+    return 0
+  fi
+  printf 'healthy|%s day(s)' "$days"
+}
+
+# Nothing in this repository measured certificate expiry. checkup_container_dns
+# is a PROXY for it -- stale container DNS blocked issuance and renewal once --
+# and a proxy is not the measurement. Nine routes share one resolver and one
+# ACME account; if renewal stops, every one of them breaks at the same moment
+# and the first symptom is a browser error.
+checkup_certificates() {
+  if ! cmd_exists openssl; then
+    checkup_add warning "Certificate expiry is UNKNOWN: openssl is not installed, so nothing measured what Traefik serves."
+    checkup_add advice "apt-get install -y openssl   # the certificate check needs it"
+    return 0
+  fi
+  if [[ "${ENABLE_TRAEFIK:-0}" != "1" ]]; then
+    checkup_add healthy "Traefik is not enabled, so there are no certificates to check."
+    return 0
+  fi
+  local entry svc host measured verdict sev why
+  local checked=0 unknown=0 soonest="" soonest_host=""
+  while IFS= read -r entry; do
+    host="${entry#*|}"; svc="${entry%%|*}"
+    [[ -n "$host" ]] || continue
+    if ! measured="$(tls_probe_host "$host")"; then
+      unknown=$(( unknown + 1 ))
+      checkup_add warning "Certificate for $host ($svc) is UNKNOWN: no certificate could be read from the local TLS listener."
+      checkup_add advice "openssl s_client -connect 127.0.0.1:443 -servername $host </dev/null 2>&1 | head -20   # read-only: whether Traefik answers for that name at all"
+      continue
+    fi
+    checked=$(( checked + 1 ))
+    verdict="$(tls_cert_verdict "${measured%%|*}" "$(cut -d'|' -f2 <<< "$measured")" "${measured#*|*|}")"
+    sev="${verdict%%|*}"; why="${verdict#*|}"
+    case "$sev" in
+      critical)
+        checkup_add critical "Certificate for $host ($svc) $why."
+        checkup_add action "openssl s_client -connect 127.0.0.1:443 -servername $host -verify_hostname $host </dev/null 2>&1 | grep -E 'Verify return code|subject='   # read-only: what Traefik actually serves for that name" ;;
+      warning)
+        checkup_add warning "Certificate for $host ($svc) $why."
+        checkup_add advice "docker logs traefik --tail 200 2>&1 | grep -i acme   # read-only: why the renewal did not happen" ;;
+      healthy)
+        local d="${measured%%|*}"
+        if [[ -z "$soonest" ]] || (( d < soonest )); then soonest="$d"; soonest_host="$host"; fi ;;
+    esac
+  done < <(managed_route_hosts)
+  if (( checked == 0 && unknown == 0 )); then
+    checkup_add warning "No routed hostnames were checked for certificate expiry, so HTTPS validity is UNKNOWN."
+    checkup_add advice "sudo domum-media doctor traefik   # read-only: the hostnames this installation believes it routes"
+  elif [[ -n "$soonest" ]]; then
+    checkup_add healthy "All measured certificates are trusted; the soonest expiry is $soonest day(s) away ($soonest_host)."
+  fi
+}
+
 container_status_summary() {
   local container_name="$1"
   local status health
@@ -9725,20 +9899,7 @@ doctor_traefik() {
   fi
   echo
 
-  hosts+=("dashboard|${TRAEFIK_DASHBOARD_HOST:-}")
-  [[ "${ENABLE_JELLYFIN:-0}" == "1" ]]    && hosts+=("jellyfin|${JELLYFIN_HOST:-}")
-  [[ "${ENABLE_PLEX:-0}" == "1" ]]        && hosts+=("plex|${PLEX_HOST:-}")
-  [[ "${ENABLE_NAVIDROME:-0}" == "1" ]]   && hosts+=("navidrome|${NAVIDROME_HOST:-}")
-  [[ "${ENABLE_CALIBRE_WEB:-0}" == "1" ]] && hosts+=("calibre-web|${CALIBRE_WEB_HOST:-}")
-  [[ "${ENABLE_KAVITA:-0}" == "1" ]]      && hosts+=("kavita|${KAVITA_HOST:-}")
-  # status-media, not status: the compose label is
-  # Host(`status-media.${DOMUM_DOMAIN}`). This listing told the operator the
-  # wrong hostname, which is a report naming the wrong subject -- and it is
-  # the listing they would have used to notice that status-media has no DNS
-  # record. tests/route-hostnames-smoke.sh pins it against the label.
-  [[ "${ENABLE_UPTIME_KUMA:-0}" == "1" ]] && hosts+=("uptime-kuma|status-media.${DOMUM_DOMAIN:-}")
-  [[ "${ENABLE_IMMICH:-0}" == "1" ]]      && hosts+=("immich|photos.${DOMUM_DOMAIN:-}")
-  [[ "${ENABLE_IMMICHFRAME:-0}" == "1" ]] && hosts+=("immichframe|${IMMICHFRAME_HOST:-}")
+  mapfile -t hosts < <(managed_route_hosts)
 
   echo "Configured hosts:"
   for entry in "${hosts[@]}"; do

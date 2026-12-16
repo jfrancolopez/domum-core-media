@@ -299,6 +299,9 @@ jobs:
       - name: Compose no-new-privileges smoke test
         run: tests/compose-no-new-privileges-smoke.sh
 
+      - name: Certificate expiry smoke test
+        run: tests/certificate-expiry-smoke.sh
+
       - name: ImmichFrame container contract smoke test
         run: tests/immichframe-compose-smoke.sh
 
