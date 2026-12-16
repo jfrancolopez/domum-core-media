@@ -11,9 +11,13 @@ re-derives it.** A running tally written into prose rots -- this project has
 corrected the same stale count three times -- so nothing below should be
 repeated to the operator without re-running the check beside it.
 
-Last reconciled: **2026-11-20**, after `a598abd` was deployed on 2026-11-19
-and closed the reporting regression recorded in section 2a; reporting
-verification and one received test email recorded in section 2b.
+Last reconciled: **2026-12-15**, after a full review of the live host. The
+figures in section 1 were re-measured that day; section 2z records what that
+review found and what it changed. The previous reconciliation note, kept
+because sections 2a and 2b were written under it: *2026-11-20, after
+`a598abd` was deployed on 2026-11-19 and closed the reporting regression
+recorded in section 2a; reporting verification and one received test email
+recorded in section 2b.*
 
 ```
 git rev-parse origin/main                      # what "current" means today
@@ -27,12 +31,19 @@ git rev-list --count $(git -C /opt/domum-core-media rev-parse HEAD)..origin/main
 
 | | value | measured |
 |---|---|---|
-| `origin/main` | `a598abd` | 2026-11-20 |
-| production checkout | `a598abd` -- **equal to `main`** (deployed 2026-11-19 by the operator via `operator/domum-media-deploy-reporting-fixes.sh --expect-revision=a598abd… --confirm`) | 2026-11-19 |
-| installed binaries | `domum-media` `b5e1fc149223`, `domum-media-backup` `495f7a039802`, `domum-media-report` `14a5f7334adf` -- each verified by sha256 against the checkout by the deployment, and re-checked unprivileged 2026-11-20 | 2026-11-20 |
-| CI on `main` | green (`compose-validate`) | 2026-11-20 |
-| open pull requests | none | 2026-11-20 |
-| development worktrees | one: the primary checkout, on `main` | 2026-11-19 |
+| `origin/main` | `f0f7e92` | 2026-12-15 |
+| production checkout | **`07196f4`** -- **five commits behind `main`**. Clean working tree. The gap is this session's review work: `a362858` (ImmichFrame, disabled by default), `f512d19`, `1656ec6`, `be6e3e6`, `f0f7e92`. None of it changes a running container's image | 2026-12-15 |
+| installed binaries | `domum-media` `8808f67e5566`, `domum-media-backup` `495f7a039802`, `domum-media-report` `14a5f7334adf` -- each **byte-identical** to the production checkout AND to the development checkout, verified by sha256 unprivileged. No drift | 2026-12-15 |
+| CI on `main` | green on `a362858`, `f512d19` (runs 49704412760, 49704794509). `1656ec6` failed on a FLAKY fixture, not on the code: the ImmichFrame probe test chose its port with `RANDOM` and collided, reporting the collision as "the probe REJECTED a real JSON body". Fixed in `f0f7e92`; the kernel now assigns the port | 2026-12-16 |
+| open pull requests | none | 2026-12-15 |
+| development worktrees | one: the primary checkout, on `main` | 2026-12-15 |
+| **host kernel** | **running 6.12.118, installed 6.12.121** -- `/var/run/reboot-required` has been present since **2026-12-09**. Six days of kernel fixes are installed and inactive | 2026-12-15 |
+| Immich | **v2.7.5**, installed 2026-06-09 and never upgraded (`/api/server/version`) | 2026-12-15 |
+| containers | 14 running. **No privileged container, no added capability, `no-new-privileges:true` on all 14** | 2026-12-15 |
+| certificates | nine routes at **68--87 days**, every one `Verify return code: 0 (ok)` against the live listener with `-verify_hostname`. `frame.ladomum.com` correctly serves Traefik's DEFAULT certificate -- no router exists for it yet | 2026-12-15 |
+| last backup | `domum-media-backup.service` exited **0/SUCCESS** 2026-12-15 02:41; `/var/log/domum-media/last-success` agrees. Single restic target, `cloud`, SFTP to Hetzner. **Exit 0 is not recoverability** -- see section 2z | 2026-12-15 |
+| systemd | **no failed units**; `domum-media-image-refresh.timer` correctly `disabled` | 2026-12-15 |
+| storage | btrfs `/srv/data` 931.5 GiB with **697 GiB free**; `/` 452 G with 357 G free. Last scrub 2026-12-06, next 2027-01-03 | 2026-12-15 |
 
 ---
 
@@ -56,6 +67,88 @@ domum service's last run exited 0.
 | backup-freshness reader | an empty or whitespace-only heartbeat now answers *cannot tell* (rc=1) instead of fabricating *today 00:00* -- driven against the installed binary with `DOMUM_LOG_DIR` redirected |
 | selective-backup surface | all eleven `capabilities --has` tokens answer **0**; they answered **2** (token unknown) before the deployment |
 | protected tier | `/srv/data` 24 % used |
+
+---
+
+## 2z. What the 2026-12-15 review found
+
+A full review of the live host: architecture, security posture, code, backups,
+monitoring, and the new ImmichFrame application. Everything below was measured
+that day on the running system, not read from this repository.
+
+### What held up
+
+Most of it. The things that are easy to get wrong here are right:
+
+* **Container hardening.** All 14 running containers have
+  `no-new-privileges:true`; none is privileged; none adds a capability.
+* **The docker socket.** `docker-socket-proxy` has `POST=0`, every `ALLOW_*`
+  at 0, the socket mounted `:ro`, `read_only: true`, and sits on an
+  `internal: true` network holding exactly itself and Traefik. Traefik's
+  docker provider is pinned to that network. This is the single most
+  dangerous object on a Docker host and it is properly locked down.
+* **No public exposure.** Public DNS has no A record for the zone or for the
+  wildcard; the zone's nameservers are Cloudflare's. Only Traefik's 80/443
+  are published on `0.0.0.0`, and Aurral's proxy is bound to two specific
+  addresses rather than to all of them.
+* **No drift.** The three installed binaries are byte-identical to both
+  checkouts.
+* **TLS.** Nine routes, all trusted, 68--87 days remaining.
+* **Timers.** No failed units, and `domum-media-image-refresh.timer` is
+  correctly disabled -- the gate that stops images moving on their own.
+
+### What was wrong, and is now fixed
+
+| | |
+|---|---|
+| Nothing read a certificate | `checkup_certificates` (`1656ec6`). Trust, Traefik's DEFAULT certificate, days remaining, and whether a renewal window was already missed. `checkup_container_dns` was a proxy for this -- stale DNS once blocked issuance -- and a cause is not a measurement |
+| A healthy ImmichFrame container would have meant nothing | `checkup_immichframe` (`be6e3e6`). The healthcheck asks `/api/Config`, so the frame can be `healthy` with an empty slideshow; `/api/Asset` is now asked separately, and `[]` is not photos |
+| The Aurral validator diagnosed a permission error as a quoting error | `f512d19`. Missing and unreadable are distinguished before the quoting hypothesis is reached |
+| A flaky test accused the code of the fixture's fault | `f0f7e92`. The kernel assigns the fixture's port now |
+| Two rotated logs were 0644 while the config said they must not be | `1656ec6`. `logrotate`'s `create 0640` sets the mode of the file it CREATES and never touches copies already rotated, so the config's claim that "rotation is the point at which permissions are corrected" did not reach them. `converge_local_installation` corrects them where root already is |
+| This file and the queue both named a stale production revision | Corrected to the measured `07196f4`, with the command that produced it |
+
+### What is NOT verified, and must not be read as healthy
+
+The account running the review is in `docker` and `sudo` but **not** in `adm`
+or `systemd-journal`, and `sudo` requires a password with zero `NOPASSWD`
+entries. That is the correct posture and it is also a real limit on what one
+unprivileged session can prove:
+
+* **SMART is UNVERIFIED.** `smartctl` is installed at `/usr/sbin/smartctl`;
+  `smartctl -H` returns Permission denied. The last recorded reading is
+  2026-10-21 with all error counters at zero.
+* **The backup log is unreadable** (0640 root). The service's exit status and
+  `last-success` are both fresh, and neither is evidence of recoverability.
+* **Aurral's isolation is UNVERIFIED.** Its env file is 0600 root and
+  `iptables` needs root; the validator now says so plainly instead of
+  misdiagnosing it.
+* **`report weekly --dry-run` could not be run** -- it requires root, so no
+  email preview was rendered this session. The report's inputs were audited by
+  reading what each `checkup_*` function measures.
+* **Restore has never been rehearsed from an off-host decryption.** This host
+  holds only the age PUBLIC key, so it cannot decrypt what it writes. Every
+  recovery pack is proven *intact*; none is proven *recoverable*. This is the
+  single largest residual risk and it is unchanged by this session.
+
+### ImmichFrame: implemented, not deployed, and currently unusable
+
+The integration is complete and tested; the application cannot show photos
+against this server. ImmichFrame v1.0.40.0 requires **Immich v3.3.0 or newer**
+and this host runs **2.7.5**. Measured against the live server in a disposable
+container: it starts and serves its own API, logs `Could not determine Immich
+server version`, and `/api/Asset` returns 500. Downgrading the frame is not a
+way out -- GHSA-m92v-p4vc-5vh9 forwarded the Immich API key across cross-origin
+redirects in every release **through v1.0.38.0**, and the fix needs Immich
+v3.2.0+. There is no release that is both current and 2.x-compatible.
+
+So it ships **disabled**, with `checkup_immichframe` reporting the empty state
+rather than hiding it, and the Immich upgrade -- itself gated on the Immich
+Btrfs migration -- is what unblocks it.
+
+`frame.ladomum.com` also resolves to **domum-core, the Pi**, on both paths:
+UniFi has no record for it at all, and domum-core answers it from a wildcard.
+See `backlog/QUEUE.md`.
 
 ---
 
