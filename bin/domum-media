@@ -7369,6 +7369,103 @@ checkup_container_dns() {
   fi
 }
 
+# Whether Immich's model server is actually REACHED -- not whether its
+# container is healthy.
+#
+# This check exists because of a defect that ran for three weeks in production
+# without one unhealthy container and without one line in any report.
+#
+# Immich defaults its model-server URL to UPSTREAM's service name, which uses
+# hyphens; this deployment names containers with underscores. So
+# `immich-machine-learning` resolved to nothing, every inference request failed
+# at DNS, and 26,272 smartSearch plus 26,272 faceDetection jobs died silently
+# against 26,388 assets. Throughout, `immich_machine_learning` answered its own
+# healthcheck correctly -- it was up, it was listening, and nobody was talking
+# to it -- while the server logged an unreachable model server as a per-job
+# warning and carried on.
+#
+# A healthy container is not a reached container, and nothing here asked the
+# second question. Two things are measured, and each is reported for what it
+# is:
+#
+#   1. does the configured hostname resolve FROM INSIDE the server container.
+#      Read from the RUNNING container's environment, not from the fragment, so
+#      an undeployed fix cannot make this pass.
+#   2. the application's OWN verdict, from its log. Immich logs "Machine
+#      learning server became unhealthy (<url>)" and the matching "became
+#      healthy". The LAST such transition is the current state, and it is the
+#      only end-to-end signal available without issuing an inference request.
+#
+# Absence of either is UNKNOWN and never healthy.
+checkup_immich_ml() {
+  [[ "${ENABLE_IMMICH:-0}" == "1" ]] || return 0
+  if ! cmd_exists docker; then
+    checkup_add warning "Immich machine learning is UNKNOWN: docker is not available, so nothing asked whether the model server is reached."
+    checkup_add advice "docker ps --filter name=immich_machine_learning   # read-only: whether the model server is running at all"
+    return 0
+  fi
+
+  local state
+  state="$(docker inspect -f '{{.State.Running}}' immich_server 2>/dev/null || true)"
+  if [[ "$state" != "true" ]]; then
+    checkup_add warning "Immich machine learning is UNKNOWN: the immich_server container is not running, so nothing could be measured from it."
+    checkup_add advice "docker ps -a --filter name=immich_server   # read-only: what state the server container is in"
+    return 0
+  fi
+
+  # 1. The effective URL, read from the container that is actually running.
+  #
+  # The fallback repeated here is Immich's own, read out of the image
+  # (server/dist/config.js in v2.x, server/dist/dtos/config.dto.js in v3.x). An
+  # empty environment variable means Immich uses that default, so the check
+  # must use it too -- otherwise a server with no override would be reported as
+  # having no model server configured, which is not what Immich does.
+  local url host
+  # No `| head -1`: under pipefail a closed pipe makes sed take SIGPIPE and the
+  # substitution then reports failure for a value it DID find. The first line is
+  # taken with parameter expansion instead.
+  url="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' immich_server 2>/dev/null | sed -n 's/^IMMICH_MACHINE_LEARNING_URL=//p' || true)"
+  url="${url%%$'\n'*}"
+  [[ -n "$url" ]] || url="http://immich-machine-learning:3003"
+  host="${url#*://}"; host="${host%%/*}"; host="${host%%:*}"
+
+  if [[ -z "$host" ]]; then
+    checkup_add warning "Immich machine learning is UNKNOWN: no hostname could be read out of '$url'."
+    checkup_add advice "docker inspect immich_server --format '{{range .Config.Env}}{{println .}}{{end}}'   # read-only: the environment the server was created with"
+  elif docker exec immich_server getent hosts "$host" >/dev/null 2>&1; then
+    checkup_add healthy "Immich's model server hostname ($host) resolves from immich_server."
+  else
+    checkup_add critical "Immich cannot resolve its own model server: '$host' is NO SUCH HOST from inside immich_server, so EVERY Smart Search and Face Detection job fails at DNS. The model server's container stays healthy while this is true, and the failures are logged only per job. The hostname must equal the model server's container name; a mismatch is usually upstream's hyphenated default against this deployment's underscored container names."
+    checkup_add action "sudo domum-media apply   # recreates immich_server with IMMICH_MACHINE_LEARNING_URL from compose/photos/immich.yml. An environment change cannot be applied to a running container"
+  fi
+
+  # 2. The application's own verdict, newest transition last.
+  #
+  # Captured into a variable and matched in bash. Never `docker logs | grep -q`:
+  # under pipefail a match can close the pipe, docker logs takes SIGPIPE, and
+  # the pipeline then reports failure for a line that WAS found.
+  local lg transitions last
+  lg="$(docker logs --tail 4000 immich_server 2>&1 || true)"
+  transitions="$(grep -F 'Machine learning server became' <<< "$lg" || true)"
+  if [[ -z "$transitions" ]]; then
+    checkup_add advice "Immich has logged no model-server health transition in its last 4000 lines, so its own verdict is UNKNOWN; the resolution check above is the only measurement."
+  else
+    last="${transitions##*$'\n'}"
+    case "$last" in
+      *unhealthy*)
+        checkup_add critical "Immich itself reports its model server UNHEALTHY -- the newest transition in its log is: ${last##*] }. Smart Search and Face Detection produce nothing while this holds, and no container reports unhealthy because the model server is up and merely unreached."
+        checkup_add action "sudo docker logs --tail 50 immich_server   # read-only: the failures, with the URL Immich is actually using"
+        ;;
+      *healthy*)
+        checkup_add healthy "Immich reports its model server reachable (its own newest transition)."
+        ;;
+      *)
+        checkup_add advice "Immich's newest model-server transition could not be classified: ${last##*] }"
+        ;;
+    esac
+  fi
+}
+
 checkup_notification_path() {
   local notifier
   notifier="$(systemctl is-enabled domum-media-weekly-report.timer 2>/dev/null || true)"
@@ -9261,6 +9358,9 @@ checkup_collect_all() {
   checkup_certificates
   # A frame whose container is healthy and whose slideshow is empty.
   checkup_immichframe
+  # A model server that is healthy and is reached by nobody. Measured
+  # 2026-12-16: three weeks of that, and no check here noticed.
+  checkup_immich_ml
   # Whether a warranted alert can leave the host at all. Last, because it is
   # the check that decides whether any of the above would ever be seen.
   checkup_notification_path

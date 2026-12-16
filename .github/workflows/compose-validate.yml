@@ -311,6 +311,9 @@ jobs:
       - name: Immich machine-learning URL contract smoke test
         run: tests/immich-ml-url-contract-smoke.sh
 
+      - name: Immich machine-learning checkup smoke test
+        run: tests/immich-ml-checkup-smoke.sh
+
       - name: ImmichFrame container contract smoke test
         run: tests/immichframe-compose-smoke.sh
 
