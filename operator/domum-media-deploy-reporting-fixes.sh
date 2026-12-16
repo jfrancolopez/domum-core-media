@@ -85,7 +85,35 @@ done
 abort() { printf 'ABORT: %s\n' "$*" >&2; exit 1; }
 say()   { printf '  %s\n' "$*"; }
 
-[ "$(id -u)" -eq 0 ] || abort "must run as root: it installs into $BIN_DIR"
+# The roots above say they are overridable "ONLY so this script can be
+# rehearsed" -- and then this gate made an unprivileged rehearsal impossible,
+# so that path had never once been exercised. A rehearsal nobody can run is
+# not a safety net.
+#
+# DOMUM_DEPLOY_REHEARSAL=1 relaxes the root gate and NOTHING else. It cannot
+# reach production, because it requires every one of the four roots to have
+# been moved OFF its production default: the defaults are the production paths,
+# so a real deployment can never satisfy this and never skips the gate. If any
+# root is still production, the gate stands -- and says why, rather than
+# silently ignoring the variable.
+if [ "${DOMUM_DEPLOY_REHEARSAL:-0}" = "1" ]; then
+  for _pair in \
+    "CHECKOUT=/opt/domum-core-media" \
+    "BIN_DIR=/usr/local/bin" \
+    "LIB_DIR=/usr/local/lib/domum-media" \
+    "UNIT_DIR=/etc/systemd/system"; do
+    _name="${_pair%%=*}"; _default="${_pair#*=}"
+    # Indirect expansion, not eval: shellcheck cannot see through eval and
+    # flagged the result SC2154, and operator/*.sh is checked at
+    # severity=warning in CI.
+    _value="${!_name}"
+    [ "$_value" != "$_default" ] || abort \
+      "DOMUM_DEPLOY_REHEARSAL=1 but $_name is still the production path $_default. A rehearsal must point every root somewhere disposable; set DOMUM_DEPLOY_${_name} first."
+  done
+  say "REHEARSAL: root gate relaxed; all four roots point away from production"
+else
+  [ "$(id -u)" -eq 0 ] || abort "must run as root: it installs into $BIN_DIR"
+fi
 [ -d "$CHECKOUT/.git" ] || abort "not a git checkout: $CHECKOUT"
 command -v jq >/dev/null 2>&1 || abort "jq is required to verify the new output"
 
