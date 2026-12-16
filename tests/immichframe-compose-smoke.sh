@@ -180,57 +180,90 @@ probe_body="$(jq -r '.services.immichframe.healthcheck.test[-1]' "$TMP/rendered.
   | sed 's/\$\$/\$/g')"
 [[ -n "$probe_body" && "$probe_body" != "null" ]] || fail "10: could not extract the probe body"
 
-# A one-shot TCP server, in python3 rather than nc: netcat-traditional and
-# netcat-openbsd disagree about -q and -N, and a test that depends on which
-# netcat a host happens to have is not a test.
-SERVER_PY="$TMP/serve_once.py"
+# A TCP server in python3 rather than nc: netcat-traditional and netcat-openbsd
+# disagree about -q and -N, and a test that depends on which netcat a host
+# happens to have is not a test.
+#
+# The KERNEL chooses the port -- bind to 0 and report back what it got. Picking
+# one at random collides, and a collision here failed as "the probe REJECTED a
+# real JSON body", which accuses the code under test of a fault the fixture
+# committed. CI run 49706542300 failed exactly that way while the identical
+# test had passed on the commit before it. A flaky test that lies about the
+# subject is worse than no test.
+#
+# It also serves in a LOOP rather than once: a single accept() is consumed by
+# any stray connection, and then the real probe meets a closed socket.
+SERVER_PY="$TMP/serve.py"
 cat > "$SERVER_PY" <<'PYEOF'
-import socket, sys
-port = int(sys.argv[1]); body = sys.argv[2].encode(); ready = sys.argv[3]
+import socket, sys, threading
+body = sys.argv[1].encode(); ready = sys.argv[2]
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", port)); s.listen(1); s.settimeout(25)
-open(ready, "w").write("ready")
-try:
-    c, _ = s.accept()
-except socket.timeout:
-    raise SystemExit(0)
-c.recv(8192)
-c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-          b"Connection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
-c.close(); s.close()
+s.bind(("127.0.0.1", 0)); s.listen(8); s.settimeout(60)
+# The port goes into the readiness file, so the test learns it from the kernel
+# instead of guessing it.
+with open(ready + ".tmp", "w") as fh:
+    fh.write(str(s.getsockname()[1]))
+import os; os.rename(ready + ".tmp", ready)   # atomic: never a half-written port
+def serve(c):
+    try:
+        c.recv(8192)
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                  b"Connection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+    except OSError:
+        pass
+    finally:
+        try: c.close()
+        except OSError: pass
+while True:
+    try:
+        c, _ = s.accept()
+    except socket.timeout:
+        break
+    threading.Thread(target=serve, args=(c,), daemon=True).start()
 PYEOF
 
-# Readiness is a FILE the server writes after listen(), polled here. A fifo
-# rendezvous was tried first and is fragile; a sleep is a race.
-serve_once() {  # $1 = port, $2 = body
-  local flag="$TMP/ready.$1" i
+SERVER_PIDS=()
+serve_http() {  # $1 = body; echoes the port the kernel assigned
+  local flag="$TMP/ready.$RANDOM$RANDOM" i
   rm -f "$flag"
-  python3 -I "$SERVER_PY" "$1" "$2" "$flag" >/dev/null 2>&1 &
-  for i in $(seq 1 150); do
-    [[ -f "$flag" ]] && return 0
+  python3 -I "$SERVER_PY" "$1" "$flag" >/dev/null 2>&1 &
+  SERVER_PIDS+=("$!")
+  for i in $(seq 1 200); do
+    if [[ -s "$flag" ]]; then cat "$flag"; return 0; fi
     sleep 0.1
   done
-  fail "10: the fixture server on port $1 never started listening"
+  fail "10: the fixture server never reported a listening port"
+}
+stop_servers() {
+  local pid
+  for pid in "${SERVER_PIDS[@]:-}"; do [[ -n "$pid" ]] && kill "$pid" 2>/dev/null; done
+}
+trap 'stop_servers; rm -rf -- "$TMP"' EXIT
+
+run_probe() {  # $1 = port; prints what the probe saw, for a failure that explains itself
+  bash -c "${probe_body//8080/$1}" 2>&1
 }
 
-run_probe() {  # $1 = port
-  bash -c "${probe_body//8080/$1}" >/dev/null 2>&1
-}
-
-port_json=$(( 20000 + RANDOM % 10000 ))
-serve_once "$port_json" '{"interval":45,"showClock":true}'
-run_probe "$port_json" || fail "10: the probe REJECTED a real /api/Config JSON body"
+port_json="$(serve_http '{"interval":45,"showClock":true}')"
+if ! out="$(run_probe "$port_json")"; then
+  fail "10: the probe REJECTED a real /api/Config JSON body on port $port_json. It said: ${out:-<nothing>}"
+fi
 ok "a JSON body with \"interval\" -> healthy"
 
-port_spa=$(( 20000 + RANDOM % 10000 ))
-serve_once "$port_spa" '<!doctype html><html><head><title>ImmichFrame</title></head></html>'
-run_probe "$port_spa" && fail "10: the probe ACCEPTED the single-page-app shell -- a 200 is not evidence"
+# A 200 is not evidence. Every unknown path on this image answers 200 with this
+# shell, so a probe that accepts it reports healthy for a broken frame.
+port_spa="$(serve_http '<!doctype html><html><head><title>ImmichFrame</title></head></html>')"
+run_probe "$port_spa" >/dev/null 2>&1 \
+  && fail "10: the probe ACCEPTED the single-page-app shell -- a 200 is not evidence"
 ok "a 200 carrying the SPA shell -> unhealthy, which is the point"
 
-port_dead=$(( 20000 + RANDOM % 10000 ))
-run_probe "$port_dead" && fail "10: the probe ACCEPTED a closed port"
+# A port nothing is listening on. Taken from the kernel too: a guessed number
+# might be in use, and the probe would then be right to succeed.
+port_dead="$(python3 -I -c 'import socket
+s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; s.close(); print(p)')"
+run_probe "$port_dead" >/dev/null 2>&1 && fail "10: the probe ACCEPTED a closed port $port_dead"
 ok "nothing listening -> unhealthy"
 
-wait 2>/dev/null || true
+stop_servers
 echo "OK: the ImmichFrame container's contract holds and its health probe discriminates"
