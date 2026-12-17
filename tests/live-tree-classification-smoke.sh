@@ -264,4 +264,72 @@ echo "  called at relative line $lt, after the recovery-point proof at $rp"
 grep -q 'live_ok' <<< "$mig" || fail "the migration does not track the live-tree outcome"
 echo "  outcome tracked in live_ok and surfaced in the summary"
 
+# ---------------------------------------------------------------------------
+# 11 and 12 are the Immich/Postgres shape, which the Plex fixture cannot reach.
+# Measured on production 2026-12-16: the proof snapshot of /srv/data/immich is
+# taken with Postgres STOPPED, so pg_stat/*.stat are present in it; Postgres
+# deletes them at startup and writes pg_stat_tmp/*.stat instead. The report
+# said "4 lost, 4 added" and warned that files were GONE from a 26,388-photo
+# library. Noise in a safety report is a defect: it teaches the reader to skim
+# the one list that exists to be read.
+echo "== 13. POSTGRES STATISTICS are expected churn, in both directions =="
+reset_trees
+mkdir -p "$SNAP/postgres/pg_stat" "$LIVE/postgres/pg_stat_tmp"
+for f in db_0 db_13780 db_16384 global; do
+  printf 'stats for %s' "$f" > "$SNAP/postgres/pg_stat/$f.stat"
+  printf 'stats for %s' "$f" > "$LIVE/postgres/pg_stat_tmp/$f.stat"
+done
+out="$(classify)"
+if grep -q '^LOST ' <<< "$out";  then fail "a pg_stat file read as LOST:
+$out"; fi
+if grep -q '^ADDED ' <<< "$out"; then fail "a pg_stat_tmp file read as ADDED:
+$out"; fi
+# A snapshotted file that is gone and expected is PRUNED; one that appeared and
+# is expected is CHURN. Both are the quiet classifications; neither is a finding.
+[ "$(grep -c '^PRUNED ' <<< "$out" || true)" = 4 ] \
+  || fail "expected 4 PRUNED records for the removed pg_stat files, got:
+$out"
+[ "$(grep -c '^CHURN ' <<< "$out" || true)" = 4 ] \
+  || fail "expected 4 CHURN records for the new pg_stat_tmp files, got:
+$out"
+echo "  4 pruned, 4 churn, no LOST and no ADDED"
+
+# The fix must not have been bought by silencing Postgres generally. These are
+# the paths that changed in the SAME production run and that an operator must
+# still be shown: a WAL segment, the commit log, the control file.
+echo "== 14. real POSTGRES STATE is still surfaced, not silenced with it =="
+reset_trees
+mkdir -p "$SNAP/postgres/pg_wal" "$LIVE/postgres/pg_wal" \
+         "$SNAP/postgres/pg_xact" "$LIVE/postgres/pg_xact" \
+         "$SNAP/postgres/global"  "$LIVE/postgres/global"
+printf 'wal-before'      > "$SNAP/postgres/pg_wal/000000010000000000000060"
+printf 'wal-AFTER-xxxxx' > "$LIVE/postgres/pg_wal/000000010000000000000060"
+printf 'xact-before'     > "$SNAP/postgres/pg_xact/0000"
+printf 'xact-AFTER'      > "$LIVE/postgres/pg_xact/0000"
+printf 'control-before'  > "$SNAP/postgres/global/pg_control"
+printf 'control-AFTER'   > "$LIVE/postgres/global/pg_control"
+out="$(classify)"
+for want in postgres/pg_wal/000000010000000000000060 postgres/pg_xact/0000 postgres/global/pg_control; do
+  grep -q "^CHANGED $want\$" <<< "$out" \
+    || fail "$want was not reported as CHANGED; real database state is being silenced:
+$out"
+done
+[ "$(grep -c '^CHURN ' <<< "$out" || true)" = 0 ] \
+  || fail "real database state was classified as churn:
+$out"
+echo "  WAL, pg_xact and pg_control all still CHANGED, none churn"
+
+# And a photo under a path that merely CONTAINS the word stat must not inherit
+# the exemption: the patterns are directory-anchored on purpose.
+echo "== 15. a path that only LOOKS like a stats path is not exempt =="
+reset_trees
+mkdir -p "$SNAP/library/upload/statues" "$LIVE/library/upload/statues"
+printf 'original-photo' > "$SNAP/library/upload/statues/IMG_0001.jpg"
+printf 'DIFFERENT'      > "$LIVE/library/upload/statues/IMG_0001.jpg"
+out="$(classify)"
+grep -q '^CHANGED library/upload/statues/IMG_0001.jpg$' <<< "$out" \
+  || fail "a photo under a 'statues' directory was not reported as CHANGED:
+$out"
+echo "  a photo under statues/ is still CHANGED"
+
 echo "PASS: live tree classification smoke test"

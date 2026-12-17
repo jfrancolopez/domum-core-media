@@ -31,19 +31,19 @@ git rev-list --count $(git -C /opt/domum-core-media rev-parse HEAD)..origin/main
 
 | | value | measured |
 |---|---|---|
-| `origin/main` | `899a8c0` (plus this commit) | 2026-12-16 |
-| production checkout | **`899a8c0`** -- deployed by the operator on 2026-12-16 and verified afterwards: all five installed files byte-match the checkout and the four capability tokens the upgrade script preflights all answer 0. Clean working tree | 2026-12-16 |
-| installed binaries | `domum-media` **`774b17f136eb`**, `domum-media-backup` `495f7a039802`, `domum-media-report` `14a5f7334adf` -- each **byte-identical** to the production checkout, verified by sha256 unprivileged. No drift | 2026-12-16 |
+| `origin/main` | `c015b25` (plus this commit) | 2026-12-17 |
+| production checkout | **`c015b25`** -- fast-forwarded by the operator on 2026-12-16 from `f31d583`, clean working tree, verified by reading `.git/refs/heads/main` directly. **Behind `main` again** as of this commit: the stage 4 archive fix below is undeployed | 2026-12-17 |
+| installed binaries | `domum-media` **`cb9bc3dd237a`**, `domum-media-backup` `495f7a039802`, `domum-media-report` `14a5f7334adf` -- each verified by the deploy script against the `c015b25` checkout. The `c015b25` deploy reported `bin/domum-media` unchanged, correctly: that commit touched only `operator/` and `tests/` | 2026-12-17 |
 | CI on `main` | green on `a362858`, `f512d19` (runs 49704412760, 49704794509). `1656ec6` failed on a FLAKY fixture, not on the code: the ImmichFrame probe test chose its port with `RANDOM` and collided, reporting the collision as "the probe REJECTED a real JSON body". Fixed in `f0f7e92`; the kernel now assigns the port | 2026-12-16 |
 | open pull requests | none | 2026-12-15 |
 | development worktrees | one: the primary checkout, on `main` | 2026-12-15 |
 | host kernel | **6.12.121+deb13-amd64 running**; `/var/run/reboot-required` is gone. Rebooted by the operator 2026-12-16 16:13 EST; no failed units afterwards | 2026-12-16 |
-| Immich | **v2.7.5**, installed 2026-06-09 and never upgraded (`/api/server/version`) | 2026-12-15 |
+| Immich | **v2.7.5 application on a VectorChord database** -- mid-upgrade, stages 1--3 of 5 done. `/api/server/version` answers `{"major":2,"minor":7,"patch":5}`; `pg_extension` lists `vchord 0.4.3` and `vector 0.8.1` and **no `vectors`**. This is a SUPPORTED pairing, not a broken one -- it is what the dual image exists for -- and it is safe to sit in. See the Immich section below | 2026-12-17 |
 | containers | **12 running** after the reboot, not 14: the two Aurral experiment containers exited 0 and did not return, which is correct -- they carry no restart policy and must not run without their firewall protection. No privileged container, no added capability | 2026-12-16 |
 | certificates | nine routes at **68--87 days**, every one `Verify return code: 0 (ok)` against the live listener with `-verify_hostname`. `frame.ladomum.com` correctly serves Traefik's DEFAULT certificate -- no router exists for it yet | 2026-12-15 |
 | last backup | `domum-media-backup.service` exited **0/SUCCESS** 2026-12-15 02:41; `/var/log/domum-media/last-success` agrees. Single restic target, `cloud`, SFTP to Hetzner. **Exit 0 is not recoverability** -- see section 2z | 2026-12-15 |
 | systemd | **no failed units**; `domum-media-image-refresh.timer` correctly `disabled` | 2026-12-15 |
-| storage | btrfs `/srv/data` 932 G with **698 G free**; `/` 452 G with 354 G free. Last scrub 2026-12-06, next 2027-01-03 | 2026-12-16 |
+| storage | btrfs `/srv/data` 932 G with **697 G free**; `/` 452 G with 354 G free. The 1 G drop is the 785 MB archived v2.7.5 server image; the subvolume conversion itself cost almost nothing, being a reflink copy. Last scrub 2026-12-06, next 2027-01-03 | 2026-12-17 |
 
 ---
 
@@ -177,7 +177,27 @@ in the same window as the Immich v3 upgrade, which recreates it anyway. The
 
 ---
 
-### Immich 2.7.5 -> v3.4.2: prepared and staged, not deployed
+### Immich 2.7.5 -> v3.4.2: IN PROGRESS, stages 1--3 of 5 done (2026-12-17)
+
+Stages 1, 2 and 3 ran on 2026-12-16/17 and each was verified independently of
+the script's exit code. Stage 4 **aborted before changing anything** on a defect
+in the repository's own archive logic, since fixed; it must be deployed and
+retried. The live position, measured:
+
+| | measured |
+|---|---|
+| `/srv/data/immich` | Btrfs subvolume (inode 256, was 273). Original preserved at `.premigration`. Four snapshots held |
+| vector extension | `vchord 0.4.3` + `vector 0.8.1`. **`vectors` (pgvecto.rs) is gone** |
+| application | still v2.7.5, healthy. Stage 4 is the version jump |
+| images | both Immich images pinned by digest; `:release` gone. All five pinned images present locally, so no pull is needed |
+| assets | 26,388, unchanged through every stage |
+| machine learning | **fixed and live.** Stage 3's `apply` recreated `immich_server` with `IMMICH_MACHINE_LEARNING_URL`; Immich logged `Machine learning server became healthy (http://immich_machine_learning:3003)` |
+| `smart_search` / `face_search` / `person` | still 0. The backfill has not been run; it is deliberately being run ONCE, on v3 |
+
+The rest of this section is the plan as written before the stages ran, kept
+because it is the reasoning the stages implement.
+
+#### The plan
 
 Immich **v3.0.0 removed pgvecto.rs**, and this database still uses it. The
 migration to VectorChord is performed by Immich at startup and only by a version

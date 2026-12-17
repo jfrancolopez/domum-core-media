@@ -12051,6 +12051,21 @@ migrate_runtime_expected() {  # $1 = path relative to the tree root
     */Crash?Reports/*|*/Codecs/*|*/Updates/*) return 0 ;;
     *.pid|*.lock|*.sock) return 0 ;;
     *-wal|*-shm|*-journal) return 0 ;;
+    # PostgreSQL's cumulative statistics, and ONLY those. Measured 2026-12-16
+    # during the Immich Btrfs migration: the proof snapshot is taken while
+    # Postgres is STOPPED, which is exactly when pg_stat/*.stat exist. Postgres
+    # deletes them on startup and rebuilds them under pg_stat_tmp/. The live
+    # tree therefore showed four files LOST and four ADDED -- the same four
+    # names -- and the operator was told that files were "GONE" from a
+    # 26,388-photo library. They were not. Postgres itself discards these on
+    # any crash or restart; they are counters, not data.
+    #
+    # Deliberately NOT listed: pg_wal, pg_xact, pg_control, pg_internal.init
+    # and current_logfiles. Those are real database state. They also change on
+    # every start, so listing them would make the report quieter -- which is
+    # the argument for silencing them and the reason not to. A changed WAL
+    # segment is worth an operator's eyes; a statistics counter is not.
+    */pg_stat/*|*/pg_stat_tmp/*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -13531,7 +13546,33 @@ archive_image_to_file() {  # $1 = image id, $2 = destination .tar
   local img="$1" dest="$2" dir
   dir="$(dirname "$dest")"
   install -d -m 0750 "$dir" || { warn "cannot create $dir"; return 1; }
-  [[ -e "$dest" ]] && { warn "refusing to overwrite an existing archive: $dest"; return 1; }
+  # An archive already at $dest is an archive of THIS image: the destination
+  # name is keyed on the image ID by both callers. So there is nothing to
+  # overwrite, and a blanket refusal is wrong.
+  #
+  # Measured 2026-12-16: stage 3 and stage 4 of the Immich v3 upgrade both
+  # archive the SAME v2.7.5 server image. Stage 3 wrote it; stage 4 refused
+  # here and aborted with "could not create a pre-upgrade recovery point" --
+  # denying a recovery point at the exact moment one matters most, immediately
+  # before a major-version upgrade. A refusal that blocks the second recovery
+  # point of one maintenance window is not a safety mechanism.
+  #
+  # Reuse is conditional on PROOF, not on the name: the checksum recorded
+  # beside the archive is recomputed and compared. An archive that fails that
+  # is neither reused nor overwritten nor deleted -- it is reported, and the
+  # caller still fails, because a file that cannot be proven intact must never
+  # be bound into recovery metadata as though it could.
+  if [[ -e "$dest" ]]; then
+    local want_sum have_sum
+    want_sum="$(tr -d '[:space:]' < "$dest.sha256" 2>/dev/null || true)"
+    have_sum="$(sha256sum "$dest" 2>/dev/null | awk '{print $1}')"
+    if [[ -n "$want_sum" && -n "$have_sum" && "$want_sum" == "$have_sum" ]]; then
+      migrate_stage archive "already archived and VERIFIED against its recorded checksum, reusing: $dest"
+      return 0
+    fi
+    warn "an archive already exists at $dest but it does NOT verify against its recorded checksum (recorded: ${want_sum:-none}, measured: ${have_sum:-unreadable}). Refusing to overwrite it and refusing to present it as a recovery artifact."
+    return 1
+  fi
   docker image inspect "$img" >/dev/null 2>&1     || { warn "image $img is not present locally; nothing to archive"; return 1; }
   local serr
   serr="$(mktemp)" || { warn "cannot create a temporary file for docker's output"; return 1; }
@@ -13879,18 +13920,19 @@ the container is recreated, so a dump could not be restored to the same place."
     [[ -n "$img" ]] || { volume_restart; rm -f "$staged"; die "No image id to archive for $service"; }
     arch="$(image_archive_dir)/${service}-${img#sha256:}.tar"
     arch="${arch:0:200}"
-    if [[ -e "$arch" ]]; then
-      migrate_stage archive "image already archived at $arch"
-      arch_sha="$(cat "$arch.sha256" 2>/dev/null || true)"
-    else
-      migrate_stage archive "saving $img -> $arch"
-      if ! archive_image_to_file "$img" "$arch"; then
-        volume_restart; rm -f "$staged"
-        die "Could not archive $img. The dumps exist but no metadata was bound."
-      fi
-      arch_sha="$(cat "$arch.sha256")"
-      migrate_stage archive "archived $(stat -c %s "$arch") bytes, sha256 ${arch_sha:0:16}…"
+    # No "already archived" branch here. archive_image_to_file reuses an
+    # existing archive itself, but only after proving it intact. The branch
+    # that used to live here accepted ANY file of the right name and read its
+    # checksum with `|| true`, so a truncated or half-written archive bound an
+    # EMPTY sha256 into the recovery metadata and still reported success --
+    # a recovery point that claims an application image it cannot prove.
+    migrate_stage archive "saving $img -> $arch"
+    if ! archive_image_to_file "$img" "$arch"; then
+      volume_restart; rm -f "$staged"
+      die "Could not archive $img. The dumps exist but no metadata was bound."
     fi
+    arch_sha="$(cat "$arch.sha256")"
+    migrate_stage archive "archived $(stat -c %s "$arch") bytes, sha256 ${arch_sha:0:16}…"
     printf "IMAGE_ARCHIVE='%s'\n" "$arch" >> "$staged"
     printf "IMAGE_ARCHIVE_SHA256='%s'\n" "$arch_sha" >> "$staged"
     printf "IMAGE_ARCHIVE_BYTES='%s'\n" "$(stat -c %s "$arch")" >> "$staged"
