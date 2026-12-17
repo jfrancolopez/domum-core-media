@@ -293,4 +293,86 @@ grep -q 'config set IMMICH_SERVER_IMAGE.*v3.4.2' <<< "$(calls)" \
   || fail "9: the mutant did not reach the v3 pin, so section 3 proves nothing about that gate. Output: $out"
 ok "killed: without the gates, a pgvecto.rs database is pinned to v3 -- which is the outage"
 
+# ---------------------------------------------------------------------------
+sect "10. every command the script runs INSIDE a container exists in that image"
+#
+# server_version() was written with `wget -qO- ...`. The immich-server image has
+# no wget. Every call returned empty, the state report said
+# `immich version : unreadable`, and stage 3's version gate -- the gate that
+# stops the stages running OUT OF ORDER -- would have refused a host that was
+# in exactly the right state. A gate that cannot read its input is not a safety
+# mechanism.
+#
+# Two kinds of check, because each catches what the other cannot:
+#   a) the function's BEHAVIOUR with no client at all, driven here, so it runs
+#      in CI where no image exists;
+#   b) the IMAGES themselves, which is decisive but only where they are pulled.
+#      Absent, that is reported UNVERIFIED -- never as a pass.
+# ---------------------------------------------------------------------------
+FN="$TMP/server_version.sh"
+awk '/^server_version\(\) \{/,/^\}/' "$SCRIPT" > "$FN"
+[ -s "$FN" ] || fail "10: server_version() could not be extracted from the script"
+grep -q 'api/server/version' "$FN" || fail "10: the extracted function does not ask for the version"
+
+# (a1) neither client present -> must FAIL and must SAY SO on stderr. An empty
+# string returned successfully would be indistinguishable from a server that
+# did not answer, and those are different findings.
+out="$(bash -c "
+set -uo pipefail
+docker() {
+  case \"\$*\" in
+    *'command -v curl'*|*'command -v wget'*) return 1 ;;
+  esac
+  return 1
+}
+jq() { cat; }
+source '$FN'
+server_version && echo 'RETURNED-SUCCESS'
+" 2>&1)"
+case "$out" in
+  *RETURNED-SUCCESS*) fail "10a: with no HTTP client the function reported success: $out" ;;
+esac
+case "$out" in
+  *"neither curl nor wget"*) : ;;
+  *) fail "10a: with no HTTP client the function said nothing about why: '$out'" ;;
+esac
+ok "no client -> fails, and says it had no way to ask"
+
+# (a2) curl present -> curl is what is used. Proves the function does not fall
+# through to the client that is not there.
+out="$(bash -c "
+set -uo pipefail
+docker() {
+  case \"\$*\" in
+    *'command -v curl'*) return 0 ;;
+    *curl*) echo '{\"major\":2,\"minor\":7,\"patch\":5}'; return 0 ;;
+  esac
+  return 1
+}
+source '$FN'
+server_version
+" 2>&1)"
+[ "$out" = "2.7.5" ] || fail "10a2: with curl present the version was '$out', not 2.7.5"
+ok "curl present -> 2.7.5 read through curl"
+
+# (b) the images themselves.
+need_in_image() {  # $1 = image ref, $2... = commands
+  local img="$1"; shift
+  if ! docker image inspect "$img" >/dev/null 2>&1; then
+    ok "UNVERIFIED: ${img##*/} is not present locally; its commands were not checked"
+    return 0
+  fi
+  local missing="" c
+  for c in "$@"; do
+    docker run --rm --network none --entrypoint sh "$img" -c "command -v $c" >/dev/null 2>&1 \
+      || missing="$missing $c"
+  done
+  [ -z "$missing" ] \
+    || fail "10b: ${img##*/} does not provide:$missing -- the script runs these inside it"
+  ok "${img##*/} provides: $*"
+}
+need_in_image "$(sed -n "s/^SERVER_V2='\(.*\)'$/\1/p" "$SCRIPT")" curl find
+need_in_image "$(sed -n "s/^SERVER_V3='\(.*\)'$/\1/p" "$SCRIPT")" curl find
+need_in_image "$(sed -n "s/^PG_DUAL='\(.*\)'$/\1/p" "$SCRIPT")" psql
+
 echo "OK: the staged upgrade refuses out-of-order execution, plans without acting, and its rollback names all three parts"

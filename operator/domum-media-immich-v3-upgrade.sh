@@ -173,9 +173,35 @@ psql_q() {  # $1 = SQL; empty output on any failure, never a false positive
     -d "${IMMICH_DB_DATABASE_NAME:-immich}" -tAc "$1" 2>/dev/null
 }
 vector_extensions() { psql_q "select string_agg(extname,' ' order by extname) from pg_extension where extname in ('vchord','vector','vectors');" | tr -d '\r'; }
+# The HTTP client is MEASURED, not assumed.
+#
+# The first version of this ran `wget -qO- http://127.0.0.1:2283/...`. The
+# immich-server image has NO wget. Measured on this host 2026-12-16, in the
+# running v2.7.5 container and in the v3.4.2 image: `curl` and `node` are
+# present, `wget` is absent in both. So every call returned an empty string,
+# the state report printed `immich version : unreadable`, and stage 3's
+# version gate -- which exists to stop the stages running OUT OF ORDER, the
+# most dangerous mistake available here -- would have refused a host that was
+# in exactly the right state. A gate that cannot read its input is not a
+# safety mechanism; it is an outage with a reassuring message.
+#
+# This is the same mistake as the four invented CLI commands: a dependency
+# asserted instead of measured. curl is tried first and wget second, so an
+# image that ever ships only wget still works. If NEITHER is present the
+# function says so on STDERR rather than returning the empty string that a
+# non-answering server would also produce -- "I had no way to ask" and "it did
+# not answer" are different findings and must not look alike.
 server_version() {
-  local v
-  v="$(docker exec immich_server sh -c 'wget -qO- http://127.0.0.1:2283/api/server/version 2>/dev/null' 2>/dev/null || true)"
+  local v=""
+  if docker exec immich_server sh -c 'command -v curl' >/dev/null 2>&1; then
+    v="$(docker exec immich_server curl -fsS --max-time 10 \
+         http://127.0.0.1:2283/api/server/version 2>/dev/null || true)"
+  elif docker exec immich_server sh -c 'command -v wget' >/dev/null 2>&1; then
+    v="$(docker exec immich_server sh -c 'wget -qO- http://127.0.0.1:2283/api/server/version 2>/dev/null' 2>/dev/null || true)"
+  else
+    echo "server_version: immich_server has neither curl nor wget, so the running version cannot be read from inside the container" >&2
+    return 1
+  fi
   [ -n "$v" ] || return 1
   jq -r '"\(.major).\(.minor).\(.patch)"' <<< "$v" 2>/dev/null
 }
