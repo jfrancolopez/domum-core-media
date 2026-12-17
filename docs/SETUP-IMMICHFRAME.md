@@ -4,10 +4,28 @@ A read-only slideshow of a **selected** Immich album, served at
 `https://frame.<domain>` through the existing Traefik instance. Private: no
 public DNS record, no published host port.
 
-## Compatibility — READ THIS FIRST
+## Compatibility — CLEARED 2026-12-17
 
-**ImmichFrame v1.0.40.0 requires Immich v3.3.0 or newer. This host runs Immich
-2.7.5.** Measured 2026-12-15 against the real image and the live server:
+**ImmichFrame v1.0.40.0 requires Immich v3.3.0 or newer. This host now runs
+Immich 3.4.2, so the requirement is met.** Measured 2026-12-17, after the
+five-stage v3 upgrade:
+
+```
+GET https://photos.ladomum.com/api/server/version
+  -> 200 {"major":3,"minor":4,"patch":2,"prerelease":null,"featureLevel":2}
+immich_server, immich_machine_learning, immich_postgres, immich_redis: all healthy
+pg_extension: vchord 0.4.3, vector 0.8.1  (pgvecto.rs removed)
+```
+
+What this does NOT yet prove: the frame has not been started against v3.4.2.
+The version requirement is satisfied; that the slideshow actually renders is a
+claim only `doctor immichframe` and a look at the screen can make. Until then
+this section says "unblocked", not "working".
+
+### What it used to say, and why it is kept
+
+Measured 2026-12-15, against Immich 2.7.5, the frame started and stayed healthy
+while being useless:
 
 ```
 GET https://photos.ladomum.com/api/server/version -> 200 {"major":2,"minor":7,"patch":5}
@@ -19,20 +37,19 @@ immichframe v1.0.40.0 startup log:
 GET http://<frame>:8080/api/Asset -> 500
 ```
 
-The container **starts and stays healthy** (its own API answers), the route and
-the certificate work, and the configuration is correct — but the slideshow has
-no photos to show. So the integration is **implemented and testable, not
-functional**, until Immich is upgraded.
+That is the shape worth remembering: **a healthy container serving nothing.**
+The same shape hid a three-week machine-learning outage on this host, where
+`immich_machine_learning` passed its own healthcheck while every request to it
+failed at DNS. A healthcheck answers "is this process up", never "is it doing
+its job". `doctor immichframe` exists because of this.
 
-The alternatives, stated plainly:
-
-| option | cost |
-|---|---|
-| Upgrade Immich 2.7.5 → v3.3+, then deploy the frame | the Immich upgrade is gated: `/srv/data/immich` is still an ordinary directory, so there is no per-service snapshot rollback point (CLAUDE.md §3) |
-| Deploy ImmichFrame v1.0.33.0 or older (pre-Immich-v3) | affected by GHSA-m92v-p4vc-5vh9 — the Immich API key was forwarded across cross-origin redirects in **every release through v1.0.38.0**. Fixed in v1.0.39.0, which requires Immich v3.2.0+. There is no release that is both current and Immich-2.x-compatible |
-
-Nothing here recommends downgrading to reach a working slideshow faster. The
-frame reads a family photo library through an API key.
+The downgrade path was considered and rejected, and the reasoning still stands
+in case the version requirement ever bites again: every ImmichFrame release
+through v1.0.38.0 is affected by GHSA-m92v-p4vc-5vh9, which forwarded the
+Immich API key across cross-origin redirects. The fix landed in v1.0.39.0,
+which requires Immich v3.2.0+. There was no release that was both current and
+Immich-2.x-compatible. The frame reads a family photo library through an API
+key; that is not a place to run a known key-leaking version.
 
 ## What it is given, and what it is not
 
@@ -133,9 +150,15 @@ how the `status-media` DNS gap was found.
    `/opt/domum-core-media/config/domum-media.conf`, set `ENABLE_IMMICHFRAME=1`.
 
 4. **DNS.** `frame.<domain>` must resolve to **this** host on both paths.
-   Measured 2026-12-15 it does not: the LAN resolver has no record at all, and
-   the split-DNS resolver answers from a wildcard pointing at the sibling host.
-   This is the same gap `status-media` has.
+   **Done — measured 2026-12-17.** The LAN resolver answers with a CNAME to
+   `traefik-media.<domain>`, which resolves to this host's LAN address; the
+   tailnet resolver answers with this host's tailnet address. Both are this
+   machine. A public resolver has **no record**, which is correct and must stay
+   that way: this application is not to be exposed to the internet.
+
+   Re-check with `getent hosts frame.<domain>` from a LAN client and from a
+   tailnet client, and compare against `ip -4 -br addr` on this host. Addresses
+   are deliberately not written here; `tests/identifier-audit.py` rejects them.
 
 5. **Apply.** `sudo domum-media apply` renders the configuration and starts the
    container. Then `sudo domum-media doctor immichframe`.
