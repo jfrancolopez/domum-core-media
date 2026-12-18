@@ -1775,7 +1775,36 @@ export_env_for_compose() {
   # Traefik by NAME, not by address: a container address changes on every
   # recreate, and tests/identifier-audit.py rejects address literals. This is
   # the GHSA-94q7-rfcf-xq9g mitigation -- see compose/media/aurral.yml.
-  export AURRAL_TRUST_PROXY="${AURRAL_TRUST_PROXY:-traefik}"
+  # Aurral hands this straight to proxy-addr.compile(), which accepts IP
+  # addresses, CIDR subnets and the presets loopback/linklocal/uniquelocal --
+  # NOT hostnames. "traefik" crash-looped the container on 2026-12-18 with
+  # `TypeError: invalid IP address: traefik`, and the smoke test did not catch
+  # it because it only asserted the value was non-empty. Non-empty is not
+  # valid: that is the "a test that asserts TEXT does not prove the thing
+  # RUNS" rule, applied to a value instead of a function.
+  #
+  # This is the domum-proxy subnet. uniquelocal is what Aurral falls back to
+  # when unset -- every private address, i.e. every LAN client -- which is the
+  # residual half of GHSA-94q7-rfcf-xq9g this exists to bound. Aurral
+  # publishes no port and sits only on domum-proxy and domum-internal, so this
+  # subnet is already the complete set of things that can reach it.
+  # Derived from the live network rather than written down, so it cannot drift
+  # if domum-proxy is ever recreated with a different subnet, and so no
+  # infrastructure address is stored in the repository.
+  #
+  # The fallback is `loopback`, which FAILS CLOSED: Aurral then trusts no
+  # X-Forwarded-For at all and every client reads as the proxy's own address.
+  # That degrades per-client rate limiting into a global one, which is a
+  # nuisance; the alternative fallback of leaving it unset means uniquelocal --
+  # every private address, i.e. every LAN client -- which is the vulnerability.
+  # A nuisance that is safe beats a default that is not.
+  if [[ -z "${AURRAL_TRUST_PROXY:-}" ]]; then
+    AURRAL_TRUST_PROXY="$(docker network inspect domum-proxy \
+      --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null \
+      | tr -d '[:space:]')"
+    [[ -n "$AURRAL_TRUST_PROXY" ]] || AURRAL_TRUST_PROXY=loopback
+  fi
+  export AURRAL_TRUST_PROXY
   export AURRAL_SAFE_MODE="${AURRAL_SAFE_MODE:-true}"
   export AURRAL_LOG_LEVEL="${AURRAL_LOG_LEVEL:-info}"
   export AURRAL_MEM_LIMIT="${AURRAL_MEM_LIMIT:-1536m}"

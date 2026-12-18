@@ -142,9 +142,20 @@ AURRAL_LIBRARY_DIR=/srv/media/aurral/library
 AURRAL_STAGING_DIR=/srv/media/aurral/staging
 AURRAL_EXPORTS_DIR=/srv/media/aurral/exports
 # Aurral trusts X-Forwarded-For from ANY private address when this is unset --
-# i.e. from any LAN client. Naming the proxy is the mitigation; Aurral's own
-# port is never published, so nothing else can present the header.
-AURRAL_TRUST_PROXY=traefik
+# i.e. from any LAN client. Bounding that is the mitigation; Aurral's own port
+# is never published, so nothing else can present the header.
+#
+# This must be an IP, a CIDR subnet, or one of proxy-addr's presets
+# (loopback, linklocal, uniquelocal). It is NOT a hostname: Aurral passes it to
+# proxy-addr.compile(), and `traefik` crash-looped the container on 2026-12-18.
+# Set it to the docker subnet of the domum-proxy network on this host. Read
+# that off the running host rather than copying it from here -- the value below
+# is the documentation range and routes nothing:
+#   docker network inspect domum-proxy --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'
+# Leaving it unset is NOT equivalent: unset means uniquelocal, which is every
+# private address. If domum-proxy is ever recreated with a different subnet,
+# this must be updated to match it.
+AURRAL_TRUST_PROXY=192.0.2.0/24
 # Plugins run AS Aurral with admin API access and are unsigned. Keep this true.
 AURRAL_SAFE_MODE=true
 # The stub that keeps cloudflared from opening a PUBLIC Cloudflare quick tunnel

@@ -71,7 +71,39 @@ echo "== 4. TRUST_PROXY is set -- the unfixed half of GHSA-94q7-rfcf-xq9g =="
 # this residual trust is not, and naming the proxy is the only bound on it.
 tp="$(q 'a["environment"].get("TRUST_PROXY") or ""')"
 [[ -n "$tp" ]] || fail "4: TRUST_PROXY is empty, so Aurral trusts every LAN client's XFF"
-echo "   TRUST_PROXY=$tp"
+
+# NON-EMPTY IS NOT VALID, and this section used to stop at non-empty. The value
+# shipped was `traefik`, which crash-looped the container on 2026-12-18 with
+# `TypeError: invalid IP address: traefik` -- and this test PASSED while the
+# application would not start. That is the repository's own rule about a test
+# asserting TEXT rather than proving the thing RUNS, applied to a value.
+#
+# Aurral hands the value to proxy-addr.compile(), so every comma-separated
+# token must be an IP, a CIDR subnet, or one of proxy-addr's three presets.
+# Parsing it the way proxy-addr does is what makes this section able to fail
+# for the reason it claims to check.
+python3 -I - "$tp" <<'PYV' || fail "4: TRUST_PROXY='$tp' is not something proxy-addr can compile; Aurral will refuse to start"
+import ipaddress, sys
+PRESETS = {"loopback", "linklocal", "uniquelocal"}
+toks = [t.strip() for t in sys.argv[1].split(",") if t.strip()]
+if not toks:
+    sys.exit(1)
+for t in toks:
+    if t in PRESETS:
+        continue
+    try:
+        ipaddress.ip_network(t, strict=False)
+    except ValueError:
+        print(f"  not an IP, subnet or preset: {t!r}", file=sys.stderr)
+        sys.exit(1)
+sys.exit(0)
+PYV
+echo "   TRUST_PROXY=$tp (parses as an address/subnet/preset)"
+
+# And it must not be the thing it is meant to replace.
+[[ "$tp" == "uniquelocal" ]] \
+  && fail "4: TRUST_PROXY=uniquelocal is Aurral's own unset default -- every private address"
+echo "   and it is not uniquelocal, which is what unset already means"
 
 echo "== 5. plugins are off =="
 # Plugins are unsigned, never auto-updated, and run AS Aurral with admin API
