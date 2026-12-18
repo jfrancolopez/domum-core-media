@@ -65,6 +65,13 @@ ENABLE_PLEX=1
 # Music streaming (Navidrome — Subsonic-compatible)
 ENABLE_NAVIDROME=1
 
+# Aurral — self-hosted music server with its own acquisition pipeline.
+# Promoted out of experiments/ on 2026-12-18 after a month of use. Default OFF:
+# it reaches the internet, bundles yt-dlp, and talks to aurral.org for its
+# friends/hub features, so enabling it is a decision, not a default. See
+# docs/SETUP-AURRAL.md before switching this on.
+ENABLE_AURRAL=0
+
 # eBook / comics
 ENABLE_CALIBRE_WEB=1
 ENABLE_KAVITA=1
@@ -87,6 +94,7 @@ PLEX_HOST=plex.example.test
 NAVIDROME_HOST=music.example.test
 CALIBRE_WEB_HOST=books.example.test
 KAVITA_HOST=kavita.example.test
+AURRAL_HOST=aurral.example.test
 IMMICHFRAME_HOST=frame.example.test
 
 # ============================================================
@@ -116,6 +124,36 @@ TAILSCALE_AUTO_UPDATE_DELAY_DAYS=14
 IMMICHFRAME_IMAGE=ghcr.io/immichframe/immichframe:v1.0.40.0@sha256:907902c8be42629ea71b13e5f5b7996d83f2420270e2c404ebf282d2fd00c39a
 IMMICHFRAME_AUTO_UPDATE=0
 IMMICHFRAME_AUTO_UPDATE_DELAY_DAYS=30
+
+# Aurral. Pinned by INDEX digest and NOT auto-updated: >= 3.0.0 is REQUIRED
+# (GHSA-94q7-rfcf-xq9g high, GHSA-4fgw-3fq7-w4mp medium are fixed there), and
+# the project shipped 3.0.0 -> 3.1.0 in four days. Review each upgrade.
+AURRAL_IMAGE=ghcr.io/lklynet/aurral:3.1.0@sha256:17d1f8ff2aaa3907d846c38b47eebdd44b10fbe00b2c993373a6da940ac2504f
+AURRAL_AUTO_UPDATE=0
+AURRAL_AUTO_UPDATE_DELAY_DAYS=30
+# A dedicated uid owning nothing else on this host.
+AURRAL_UID=61001
+# Config (users, playlists, sessions, the admin API key, integration
+# credentials) on the btrfs data tier: snapshotted, and in the OFF-SITE set.
+AURRAL_DATA_DIR=/srv/data/aurral/config
+# Music on the media tier: snapshotted locally, NOT carried off-site -- the
+# same treatment Plex, Jellyfin, Navidrome, Calibre-Web and Kavita get.
+AURRAL_LIBRARY_DIR=/srv/media/aurral/library
+AURRAL_STAGING_DIR=/srv/media/aurral/staging
+AURRAL_EXPORTS_DIR=/srv/media/aurral/exports
+# Aurral trusts X-Forwarded-For from ANY private address when this is unset --
+# i.e. from any LAN client. Naming the proxy is the mitigation; Aurral's own
+# port is never published, so nothing else can present the header.
+AURRAL_TRUST_PROXY=traefik
+# Plugins run AS Aurral with admin API access and are unsigned. Keep this true.
+AURRAL_SAFE_MODE=true
+# The stub that keeps cloudflared from opening a PUBLIC Cloudflare quick tunnel
+# to this UI for share links. Deleting it is the only step needed to re-enable
+# that, and it should be deliberate.
+AURRAL_CLOUDFLARED_STUB=/srv/data/aurral/stubs/disabled
+AURRAL_LOG_LEVEL=info
+AURRAL_MEM_LIMIT=1536m
+AURRAL_CPUS=1.5
 
 # Which photos the frame may show. AT LEAST ONE of albums / people / tags must
 # be set, or `apply` REFUSES: with all three empty, upstream resolves the

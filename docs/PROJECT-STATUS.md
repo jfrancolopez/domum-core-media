@@ -39,7 +39,7 @@ git rev-list --count $(git -C /opt/domum-core-media rev-parse HEAD)..origin/main
 | development worktrees | one: the primary checkout, on `main` | 2026-12-15 |
 | host kernel | **6.12.121+deb13-amd64 running**; `/var/run/reboot-required` is gone. Rebooted by the operator 2026-12-16 16:13 EST; no failed units afterwards | 2026-12-16 |
 | Immich | **v2.7.5 application on a VectorChord database** -- mid-upgrade, stages 1--3 of 5 done. `/api/server/version` answers `{"major":2,"minor":7,"patch":5}`; `pg_extension` lists `vchord 0.4.3` and `vector 0.8.1` and **no `vectors`**. This is a SUPPORTED pairing, not a broken one -- it is what the dual image exists for -- and it is safe to sit in. See the Immich section below | 2026-12-17 |
-| containers | **12 running** after the reboot, not 14: the two Aurral experiment containers exited 0 and did not return, which is correct -- they carry no restart policy and must not run without their firewall protection. No privileged container, no added capability | 2026-12-16 |
+| containers | **13 running** 2026-12-17: the 12 from after the reboot plus `immichframe`. The two Aurral experiment containers are still `Exited (0)` from the 2026-12-16 reboot and were correct not to return -- they carried no restart policy because their firewall did not survive a boot. Aurral has since been promoted out of `experiments/` and will run as `aurral`, with `unless-stopped`, once the operator runs the promotion. No privileged container, no added capability | 2026-12-17 |
 | certificates | nine routes at **68--87 days**, every one `Verify return code: 0 (ok)` against the live listener with `-verify_hostname`. `frame.ladomum.com` correctly serves Traefik's DEFAULT certificate -- no router exists for it yet | 2026-12-15 |
 | last backup | `domum-media-backup.service` exited **0/SUCCESS** 2026-12-15 02:41; `/var/log/domum-media/last-success` agrees. Single restic target, `cloud`, SFTP to Hetzner. **Exit 0 is not recoverability** -- see section 2z | 2026-12-15 |
 | systemd | **no failed units**; `domum-media-image-refresh.timer` correctly `disabled` | 2026-12-15 |
@@ -120,9 +120,16 @@ unprivileged session can prove:
   2026-10-21 with all error counters at zero.
 * **The backup log is unreadable** (0640 root). The service's exit status and
   `last-success` are both fresh, and neither is evidence of recoverability.
-* **Aurral's isolation is UNVERIFIED.** Its env file is 0600 root and
-  `iptables` needs root; the validator now says so plainly instead of
-  misdiagnosing it.
+* **Aurral's isolation is GONE, on purpose (2026-12-18).** It is no longer an
+  experiment: `compose/media/aurral.yml` behind `ENABLE_AURRAL`, routed through
+  Traefik, `restart: unless-stopped`. The egress firewall, the nginx sidecar,
+  the fixed-IP `aurral0` bridge and the file-based Traefik router are all
+  deleted. The operator decided Aurral is trusted after a month of use; the
+  policy only ever protected the host **from** Aurral, and never stopped Aurral
+  sending what it can read wherever it likes. What is kept is the part that is
+  still load-bearing at 3.1.0 -- `TRUST_PROXY`, `AURRAL_SAFE_MODE`, the
+  cloudflared stub, the pinned digest, uid 61001, read-only rootfs, every
+  capability dropped. See `docs/SETUP-AURRAL.md`.
 * **`report weekly --dry-run` could not be run** -- it requires root, so no
   email preview was rendered this session. The report's inputs were audited by
   reading what each `checkup_*` function measures.

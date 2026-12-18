@@ -249,9 +249,26 @@ backup_target_include_paths() {
   local target="$1"
   local paths target_default
   paths="$(backup_target_value "$target" INCLUDE_PATHS)"
-  # The cloud target defaults to immich-only so /srv/media is never swept off-site.
+  # The cloud target carries three narrow roots so /srv/media is never swept
+  # off-site. `immich_only_include_paths` keeps its name because it still
+  # returns exactly those; Aurral is composed on HERE, where the cloud scope is
+  # actually assembled, rather than by widening a function whose name would then
+  # be a lie in ten other places.
+  #
+  # Added 2026-12-18, at the operator's decision when Aurral was promoted out of
+  # experiments/: its CONFIG directory only. That is users, playlists, sessions,
+  # the generated admin API key and every integration credential -- small, and
+  # the only part that cannot be re-downloaded. The music LIBRARY stays local,
+  # under /srv/media, exactly like Plex, Jellyfin, Navidrome, Calibre-Web and
+  # Kavita. Gated on ENABLE_AURRAL so a host without Aurral keeps the identical
+  # three-root scope it has today and no off-site set changes silently.
   case "$target" in
-    cloud) target_default="$(immich_only_include_paths)" ;;
+    cloud)
+      target_default="$(immich_only_include_paths)"
+      if [[ "${ENABLE_AURRAL:-0}" == "1" ]]; then
+        target_default="$target_default ${AURRAL_DATA_DIR:-$DOMUM_DATA_ROOT/aurral/config}"
+      fi
+      ;;
     *)     target_default="${BACKUP_INCLUDE_PATHS:-/srv/data}" ;;
   esac
   printf '%s' "${paths:-$target_default}"

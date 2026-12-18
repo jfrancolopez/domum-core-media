@@ -210,8 +210,26 @@ grep -q '^dashboard|traefik-media.example.test$' <<< "$out" || fail "4: the dash
 # hostname nothing routes, which is noise dressed as a finding.
 grep -q 'jellyfin' <<< "$out" && fail "4: a DISABLED service is in the list: $out"
 ok "$(grep -c . <<< "$out") host(s), disabled services excluded"
-[[ "$(grep -c 'hosts+=(' <<< "$(sed 's/#.*//' "$CLI")")" == "9" ]] \
-  || fail "4: the host list is built in more than one place ($(grep -c 'hosts+=(' <<< "$(sed 's/#.*//' "$CLI")") sites), which is the drift this consolidates"
+# This asserted exactly NINE `hosts+=(` statements. That is not the property it
+# means. The property is that every append lives in ONE function, so a second
+# copy of the list cannot drift the way `status.` did; the number of SERVICES is
+# incidental and rises whenever one is added. It broke on 2026-12-18 when aurral
+# became the tenth -- a correct change failing a correct check, the same
+# stale-topology-invariant family as `calibre-web:unprotected`, validate.sh's
+# `-eq 11` container count, and route-hostnames-smoke's "at least 3 literals".
+#
+# So it is derived now: count the appends in the whole file and the appends
+# inside managed_route_hosts, and require them to be equal. Adding a service
+# changes both and still passes; moving one append out of the function, or
+# starting a second list anywhere, makes them differ and fails. A lower bound
+# keeps it from passing vacuously if the pattern itself ever stops matching.
+src_nc="$(sed 's/#.*//' "$CLI")"
+all_app="$(grep -c 'hosts+=(' <<< "$src_nc" || true)"
+fn_app="$(awk '/^managed_route_hosts\(\) \{/,/^\}/' <<< "$src_nc" | grep -c 'hosts+=(' || true)"
+(( all_app >= 2 )) || fail "4: found only $all_app host-list append(s); the pattern is stale"
+(( fn_app == all_app )) \
+  || fail "4: $(( all_app - fn_app )) of $all_app host-list append(s) are OUTSIDE managed_route_hosts, which is the drift this consolidates"
+ok "all $all_app appends are inside the single managed_route_hosts function"
 ok "built in exactly one place"
 
 # ---------------------------------------------------------------------------

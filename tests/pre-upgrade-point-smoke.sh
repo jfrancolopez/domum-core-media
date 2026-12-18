@@ -113,8 +113,28 @@ echo "  $n_restart restart paths; staged metadata cleaned; bind failure stated h
 echo "== 7. the archive is published atomically and never overwritten =="
 af="$(awk '/^archive_image_to_file\(\) \{/,/^\}/' "$CLI")"
 [ -n "$af" ] || fail "archive_image_to_file is missing"
-grep -q 'refusing to overwrite an existing archive' <<< "$af" \
-  || fail "it would overwrite an existing archive, destroying another point's copy"
+# An existing archive must never be OVERWRITTEN. Since 2026-12-18 the function
+# distinguishes two cases instead of refusing both: an archive that verifies
+# against its recorded checksum is REUSED, and one that does not is refused.
+# Neither path writes over it. The blanket refusal this section used to assert
+# was what made stage 4 of the Immich v3 upgrade abort with "could not create a
+# pre-upgrade recovery point", because stage 3 had already archived the same
+# image -- a refusal that denied a recovery point at the moment one mattered
+# most. Both messages are required here, so neither branch can quietly vanish.
+grep -q 'already archived and VERIFIED against its recorded checksum' <<< "$af" \
+  || fail "the verified-reuse branch is gone; the second recovery point of one
+maintenance window would be refused again"
+grep -q 'does NOT verify against its recorded checksum' <<< "$af" \
+  || fail "an archive that cannot be proven intact is no longer refused, so it
+could be bound into recovery metadata as though it were good"
+# And the overwrite itself must still be impossible: `docker save` has to sit
+# AFTER the existing-destination branch, every arm of which returns.
+p_exist="$(grep -n 'if \[\[ -e "\$dest" \]\]; then' <<< "$af" | head -1 | cut -d: -f1)"
+[ -n "$p_exist" ] || fail "there is no check for an existing destination at all"
+# This section reads TEXT. The behaviour -- reuse only on a matching checksum,
+# refusal otherwise, the file left byte-identical either way, and a mutation
+# test that kills the comparison -- is proven by running the function in
+# tests/image-archive-reuse-smoke.sh.
 grep -q '\.partial' <<< "$af" || fail "it does not stage to a .partial name"
 p_save="$(grep -n 'docker save' <<< "$af" | head -1 | cut -d: -f1)"
 p_mv="$(grep -n 'mv -- "$dest.partial" "$dest"' <<< "$af" | head -1 | cut -d: -f1)"
@@ -122,7 +142,11 @@ p_mv="$(grep -n 'mv -- "$dest.partial" "$dest"' <<< "$af" | head -1 | cut -d: -f
 [ "$p_save" -lt "$p_mv" ] || fail "the archive is published before it is written"
 grep -q 'sha256sum' <<< "$af" || fail "no checksum is written beside the archive"
 grep -q 'sync' <<< "$af" || fail "the archive is renamed without being flushed first"
-echo "  .partial -> checksum -> sync -> atomic publish; refuses to overwrite"
+[ "$p_exist" -lt "$p_save" ] \
+  || fail "docker save can run before the existing-destination check, so an
+archive could be overwritten"
+echo "  .partial -> checksum -> sync -> atomic publish; existing archive reused"
+echo "  only when its checksum verifies, and never overwritten"
 
 echo "== 8. a failed archive is fatal BEFORE the restart =="
 l_arch="$(grep -n 'archive_image_to_file' <<< "$fn" | head -1 | cut -d: -f1)"

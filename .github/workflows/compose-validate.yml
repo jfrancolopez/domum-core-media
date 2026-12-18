@@ -25,12 +25,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y shellcheck
 
       - name: Bash syntax check
-        run: bash -n bin/domum-media bin/domum-media-backup bin/domum-media-report install.sh operator/*.sh operator/rehearsals/*.sh experiments/aurral/*.sh
+        run: bash -n bin/domum-media bin/domum-media-backup bin/domum-media-report install.sh operator/*.sh operator/rehearsals/*.sh
 
       - name: shellcheck
         # Fail on real warnings/errors; info-level notes (e.g. sourcing
         # /etc/os-release, intentional subshell-scoped exports) are advisory.
-        run: shellcheck --severity=warning bin/domum-media bin/domum-media-backup bin/domum-media-report install.sh operator/*.sh operator/rehearsals/*.sh experiments/aurral/*.sh
+        run: shellcheck --severity=warning bin/domum-media bin/domum-media-backup bin/domum-media-report install.sh operator/*.sh operator/rehearsals/*.sh
 
       # The suites are shellchecked at severity=error only: SC1090 (cannot
       # follow a non-constant source) is legitimate and unavoidable in a test
@@ -317,6 +317,9 @@ jobs:
       - name: Image archive reuse smoke test
         run: tests/image-archive-reuse-smoke.sh
 
+      - name: Aurral promotion smoke test
+        run: tests/aurral-promotion-smoke.sh
+
       - name: ImmichFrame container contract smoke test
         run: tests/immichframe-compose-smoke.sh
 
@@ -531,30 +534,14 @@ jobs:
       - name: Documented commands audit
         run: python3 tests/documented-commands-audit.py
 
-      # A preflight that can only ever say STOP is not a gate. Section 1 is the
-      # load-bearing case: a counter-only difference must read as MATCH.
-      - name: Aurral firewall preflight smoke test
-        run: tests/aurral-preflight-smoke.sh
-
-      # Docker >= 29 types these fields as netip.Addr, whose ZERO value String()s
-      # to the literal "invalid IP" -- so an absent address read as a present one.
-      - name: Aurral IPv6 check smoke test
-        run: tests/aurral-ipv6-check-smoke.sh
-
-      # A blocked egress packet must be LOGGED before it is dropped: the
-      # allowed-egress LOG sits after the drops, so blocked traffic was silent.
-      - name: Aurral blocked-egress logging smoke test
-        run: tests/aurral-egress-drop-log-smoke.sh
-
-      # nginx's $host strips the port, which made Aurral's isCrossSite() classify
-      # every same-origin request as cross-site. The behavioural section skips
-      # where no nginx image is already local; the text assertions always run.
-      - name: Aurral proxy Host header smoke test
-        run: tests/aurral-proxy-host-header-smoke.sh
-      # render_traefik_dynamic DIES on an unresolved ${VAR}, so a template using a
-      # variable the envsubst allowlist does not name breaks `apply`.
-      - name: Aurral Traefik router template smoke test
-        run: tests/aurral-traefik-router-smoke.sh
+      # The five Aurral experiment tests that stood here were removed with their
+      # subjects on 2026-12-18: firewall.sh, preflight.sh, validate.sh,
+      # nginx.conf and the file-based Traefik router all went when Aurral was
+      # promoted into the regular stack. The file router in particular MUST go
+      # rather than linger -- Aurral is routed by container labels now, so
+      # keeping it would have declared a SECOND Traefik router named `aurral`
+      # pointing at an address that no longer serves anything. The suite caught
+      # that; see tests/aurral-promotion-smoke.sh for what replaced them.
 
       # Docker writes the host's resolvers into a container at CREATION and never
       # revisits them. Nothing watched this, and it silently blocked certificate

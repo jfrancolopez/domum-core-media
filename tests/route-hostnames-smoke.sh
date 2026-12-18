@@ -48,7 +48,31 @@ lab_list="$(label_prefixes)"
 cli_n="$(grep -c . <<< "$cli_list" || true)"
 lab_n="$(grep -c . <<< "$lab_list" || true)"
 (( cli_n >= 2 )) || fail "1: extracted only $cli_n hardcoded CLI hostname(s); the pattern is stale"
-(( lab_n >= 3 )) || fail "1: extracted only $lab_n compose label hostname(s); the pattern is stale"
+
+# The literal-hostname services are uptime-kuma (status-media) and immich
+# (photos) -- TWO of them. This asserted "at least 3", and the third it was
+# counting was the Aurral EXPERIMENT's file-based Traefik router. That router
+# was deleted on 2026-12-18 when Aurral moved to label routing like every other
+# service, so a correct repository started failing a correct check: the
+# stale-topology-invariant family again, after `calibre-web:unprotected`, the
+# storage invariant that aborted a correct deployment, and validate.sh's
+# `-eq 11` container count.
+#
+# Lowering the constant to 2 would only defer the next occurrence, so the
+# count is DERIVED instead. Every Host() label routes either a literal or a
+# _HOST variable, so the two extractions must PARTITION the full set. A broad
+# pattern counts the whole, and if either narrow pattern goes stale the parts
+# stop summing to it -- which is the staleness the constant was there to
+# catch, now expressed as an invariant that cannot itself go out of date.
+lab_all="$(grep -rhoE 'Host\(`[^`]+`\)' "$REPO_ROOT/compose" 2>/dev/null | sort -u)"
+lab_all_n="$(grep -c . <<< "$lab_all" || true)"
+lab_var_only="$(grep -rhoE 'Host\(`\$\{[A-Z0-9_]+_HOST\}`\)' "$REPO_ROOT/compose" 2>/dev/null \
+  | sed -E 's/.*\$\{([A-Z0-9_]+_HOST)\}.*/\1/' | sort -u)"
+lab_var_n="$(grep -c . <<< "$lab_var_only" || true)"
+(( lab_all_n >= 2 )) || fail "1: the broad Host() pattern found only $lab_all_n label(s); it is stale"
+(( lab_n + lab_var_n == lab_all_n )) \
+  || fail "1: the literal ($lab_n) and variable ($lab_var_n) scans do not partition the $lab_all_n Host() label(s); one pattern is stale"
+echo "   Host() labels : $lab_all_n = $lab_n literal + $lab_var_n variable"
 echo "   CLI hardcodes : $(tr '\n' ' ' <<< "$cli_list")"
 echo "   labels route  : $(tr '\n' ' ' <<< "$lab_list")"
 

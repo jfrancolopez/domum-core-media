@@ -1,0 +1,105 @@
+# Aurral -- a self-hosted music server, promoted from experiment to the regular
+# stack on 2026-12-18 at the operator's request, after a month of running it.
+#
+# WHAT CHANGED FROM THE EXPERIMENT, and why each change is safe:
+#
+#   * The egress firewall is GONE. `experiments/aurral/firewall.sh` blocked
+#     Aurral from the LAN, the tailnet, the host and the production Docker
+#     networks while allowing the internet. The operator has decided Aurral is
+#     trusted. That was always what the policy bought -- it protected the rest
+#     of the host FROM Aurral, and it never stopped Aurral sending what it can
+#     read to wherever it likes.
+#   * `restart: "no"` becomes `unless-stopped`. In the experiment that was
+#     load-bearing: the firewall lived only in the running kernel ruleset, so
+#     after a reboot the policy was gone and the container had to be gone too.
+#     With no policy to outlive, the reason is gone. This is why Aurral did not
+#     come back after the 2026-12-16 reboot and was correct not to.
+#   * The nginx sidecar and the fixed-IP `aurral0` bridge are GONE. Traefik is
+#     the ingress now, on domum-proxy, like every other service here. The
+#     sidecar existed to be the only thing that could reach Aurral's port and
+#     to overwrite X-Forwarded-For; Traefik does both.
+#
+# WHAT IS KEPT, and must stay kept:
+#
+#   * TRUST_PROXY. At 3.1.0 Aurral trusts X-Forwarded-For from ANY private
+#     address when this is unset -- i.e. from any LAN client. GHSA-94q7-rfcf
+#     -xq9g (high) let a spoofed XFF sign in as admin under local auto-login,
+#     and GHSA-4fgw-3fq7-w4mp let it reset the login rate limit. Both are fixed
+#     at >= 3.0.0, but the residual XFF trust is not. Naming the proxy is what
+#     bounds it. Aurral's own port is never published, so nothing else can
+#     present an XFF header to it.
+#   * AURRAL_SAFE_MODE. Plugins run AS Aurral with admin API access, are
+#     unsigned, and are never auto-updated. This disables all of them.
+#   * The cloudflared stub. yt-dlp is testable and the hub features work, but
+#     share links open a PUBLIC Cloudflare quick tunnel straight to this UI,
+#     bypassing Traefik, the LAN and the tailnet. Confirmed with the operator
+#     2026-12-18: stays disabled. Removing the stub is the only step needed to
+#     reverse that, and it should be a deliberate one.
+#   * uid 61001, read-only rootfs, all capabilities dropped, no-new-privileges.
+#     The entrypoint only switches user when started as root; started non-root
+#     it execs node directly, so nothing needs a capability.
+#   * The pinned INDEX digest. Aurral went 3.0.0 -> 3.1.0 in four days; the
+#     review notes say pin and re-review per upgrade. AURRAL_AUTO_UPDATE
+#     defaults to 0 for that reason.
+services:
+  aurral:
+    image: ${AURRAL_IMAGE}
+    container_name: aurral
+    restart: unless-stopped
+    user: ${AURRAL_USER}
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    privileged: false
+    networks:
+      - domum-proxy
+      - domum-internal
+    environment:
+      HOME: /config/home
+      AURRAL_DATA_DIR: /config
+      LIBRARY_FOLDER: /data/library
+      FILE_BROWSE_ROOTS: /data/library,/data/staging,/data/exports
+      # Traefik is the only thing that can reach this container's port, so
+      # trusting its forwarded headers -- and nothing else's -- is the whole
+      # mitigation. Resolved by name on domum-proxy rather than by address:
+      # tests/identifier-audit.py rejects address literals, and a container
+      # address changes on every recreate anyway.
+      TRUST_PROXY: ${AURRAL_TRUST_PROXY}
+      AURRAL_SAFE_MODE: ${AURRAL_SAFE_MODE}
+      LOG_LEVEL: ${AURRAL_LOG_LEVEL}
+    volumes:
+      # State on the btrfs data tier: snapshotted with every `apply`, and swept
+      # into restic. This is the directory worth protecting -- users, playlists,
+      # sessions, the generated admin API key and every integration credential.
+      - ${AURRAL_DATA_DIR:?AURRAL_DATA_DIR is required}:/config
+      # Music on the media tier, like every other media app. Downloaded audio
+      # is re-acquirable; see docs/SETUP-AURRAL.md for what is and is not
+      # carried off-host.
+      - ${AURRAL_LIBRARY_DIR:?AURRAL_LIBRARY_DIR is required}:/data/library
+      - ${AURRAL_STAGING_DIR:?AURRAL_STAGING_DIR is required}:/data/staging
+      - ${AURRAL_EXPORTS_DIR:?AURRAL_EXPORTS_DIR is required}:/data/exports
+      # Neutralised deliberately; see the header.
+      - ${AURRAL_CLOUDFLARED_STUB:?AURRAL_CLOUDFLARED_STUB is required}:/usr/local/bin/cloudflared:ro
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=domum-proxy
+      - traefik.http.routers.aurral.rule=Host(`${AURRAL_HOST}`)
+      - traefik.http.routers.aurral.entrypoints=websecure
+      - traefik.http.routers.aurral.tls=true
+      - traefik.http.routers.aurral.tls.certresolver=cf
+      - traefik.http.routers.aurral.middlewares=securityHeaders@file
+      # 3001, measured from the experiment's own nginx.conf
+      # (`proxy_pass http://aurral:3001;`), not assumed. A wrong port here
+      # gives a 502 that looks like an application fault.
+      - traefik.http.services.aurral.loadbalancer.server.port=3001
+    mem_limit: ${AURRAL_MEM_LIMIT}
+    cpus: ${AURRAL_CPUS}
+    pids_limit: 512
+
+networks:
+  domum-proxy:
+    external: true
+  domum-internal:
+    external: true

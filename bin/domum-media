@@ -917,6 +917,7 @@ kavita|ENABLE_KAVITA|KAVITA_IMAGE|KAVITA_AUTO_UPDATE|KAVITA_AUTO_UPDATE_DELAY_DA
 uptime-kuma|ENABLE_UPTIME_KUMA|UPTIME_KUMA_IMAGE|UPTIME_KUMA_AUTO_UPDATE|UPTIME_KUMA_AUTO_UPDATE_DELAY_DAYS|uptime-kuma
 immichframe|ENABLE_IMMICHFRAME|IMMICHFRAME_IMAGE|IMMICHFRAME_AUTO_UPDATE|IMMICHFRAME_AUTO_UPDATE_DELAY_DAYS|immichframe
 restic-rest-server|ENABLE_RESTIC_REST_SERVER|RESTIC_REST_SERVER_IMAGE|RESTIC_REST_SERVER_AUTO_UPDATE|RESTIC_REST_SERVER_AUTO_UPDATE_DELAY_DAYS|restic-rest-server
+aurral|ENABLE_AURRAL|AURRAL_IMAGE|AURRAL_AUTO_UPDATE|AURRAL_AUTO_UPDATE_DELAY_DAYS|aurral
 EOF
 }
 
@@ -947,6 +948,7 @@ navidrome|ENABLE_NAVIDROME|B|21|navidrome|NAVIDROME_IMAGE|
 calibre-web|ENABLE_CALIBRE_WEB|B|21|calibre-web|CALIBRE_WEB_IMAGE|
 kavita|ENABLE_KAVITA|B|21|kavita|KAVITA_IMAGE|
 immich|ENABLE_IMMICH|C|21|immich_server immich_machine_learning immich_postgres immich_redis|IMMICH_SERVER_IMAGE|
+aurral|ENABLE_AURRAL|B|30|aurral|AURRAL_IMAGE|
 EOF
 }
 
@@ -982,6 +984,8 @@ service_data_path() {
     kavita)
       dir="${KAVITA_CONFIG_DIR:-$DOMUM_DATA_ROOT/kavita/config}"; strip_config_suffix "$dir" ;;
     uptime-kuma) echo "$DOMUM_DATA_ROOT/uptime-kuma" ;;
+    aurral)
+      dir="${AURRAL_DATA_DIR:-$DOMUM_DATA_ROOT/aurral/config}"; strip_config_suffix "$dir" ;;
     *) return 1 ;;
   esac
 }
@@ -993,7 +997,7 @@ service_configured_version() {
 
 service_backup_required() {
   case "$1" in
-    jellyfin|plex|navidrome|calibre-web|kavita|immich) return 0 ;;
+    jellyfin|plex|navidrome|calibre-web|kavita|immich|aurral) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -1623,6 +1627,9 @@ compose_files_for_enabled_services() {
   if [[ "${ENABLE_KAVITA:-0}" == "1" ]]; then
     files+=("$DOMUM_DIR/compose/media/kavita.yml")
   fi
+  if [[ "${ENABLE_AURRAL:-0}" == "1" ]]; then
+    files+=("$DOMUM_DIR/compose/media/aurral.yml")
+  fi
   if [[ "${ENABLE_UPTIME_KUMA:-0}" == "1" ]]; then
     files+=("$DOMUM_DIR/compose/monitoring/uptime-kuma.yml")
   fi
@@ -1747,6 +1754,32 @@ export_env_for_compose() {
   export KAVITA_HOST="${KAVITA_HOST:-kavita.${DOMUM_DOMAIN}}"
   export KAVITA_CONFIG_DIR="${KAVITA_CONFIG_DIR:-$DOMUM_DATA_ROOT/kavita/config}"
   export KAVITA_LIBRARY_DIR="${KAVITA_LIBRARY_DIR:-$DOMUM_MEDIA_ROOT/books}"
+  # ---- Aurral ------------------------------------------------------------
+  # Pinned by INDEX digest and NOT auto-updated by default: Aurral shipped
+  # 3.0.0 -> 3.1.0 in four days, and >= 3.0.0 is REQUIRED because
+  # GHSA-94q7-rfcf-xq9g (high) and GHSA-4fgw-3fq7-w4mp are fixed there. A
+  # floating tag could not express that floor, and an auto-update across a
+  # fast-moving minor is how a review-per-upgrade rule gets skipped.
+  export AURRAL_IMAGE="${AURRAL_IMAGE:-ghcr.io/lklynet/aurral:3.1.0@sha256:17d1f8ff2aaa3907d846c38b47eebdd44b10fbe00b2c993373a6da940ac2504f}"
+  export AURRAL_AUTO_UPDATE="${AURRAL_AUTO_UPDATE:-0}"
+  export AURRAL_AUTO_UPDATE_DELAY_DAYS="${AURRAL_AUTO_UPDATE_DELAY_DAYS:-30}"
+  export AURRAL_HOST="${AURRAL_HOST:-aurral.${DOMUM_DOMAIN}}"
+  # A dedicated uid that owns nothing else on this host.
+  export AURRAL_UID="${AURRAL_UID:-61001}"
+  export AURRAL_USER="${AURRAL_USER:-${AURRAL_UID}:${AURRAL_UID}}"
+  export AURRAL_DATA_DIR="${AURRAL_DATA_DIR:-$DOMUM_DATA_ROOT/aurral/config}"
+  export AURRAL_LIBRARY_DIR="${AURRAL_LIBRARY_DIR:-$DOMUM_MEDIA_ROOT/aurral/library}"
+  export AURRAL_STAGING_DIR="${AURRAL_STAGING_DIR:-$DOMUM_MEDIA_ROOT/aurral/staging}"
+  export AURRAL_EXPORTS_DIR="${AURRAL_EXPORTS_DIR:-$DOMUM_MEDIA_ROOT/aurral/exports}"
+  export AURRAL_CLOUDFLARED_STUB="${AURRAL_CLOUDFLARED_STUB:-$DOMUM_DATA_ROOT/aurral/stubs/disabled}"
+  # Traefik by NAME, not by address: a container address changes on every
+  # recreate, and tests/identifier-audit.py rejects address literals. This is
+  # the GHSA-94q7-rfcf-xq9g mitigation -- see compose/media/aurral.yml.
+  export AURRAL_TRUST_PROXY="${AURRAL_TRUST_PROXY:-traefik}"
+  export AURRAL_SAFE_MODE="${AURRAL_SAFE_MODE:-true}"
+  export AURRAL_LOG_LEVEL="${AURRAL_LOG_LEVEL:-info}"
+  export AURRAL_MEM_LIMIT="${AURRAL_MEM_LIMIT:-1536m}"
+  export AURRAL_CPUS="${AURRAL_CPUS:-1.5}"
   export UPTIME_KUMA_IMAGE="${UPTIME_KUMA_IMAGE:-louislam/uptime-kuma:2}"
   export UPTIME_KUMA_AUTO_UPDATE="${UPTIME_KUMA_AUTO_UPDATE:-0}"
   export UPTIME_KUMA_AUTO_UPDATE_DELAY_DAYS="${UPTIME_KUMA_AUTO_UPDATE_DELAY_DAYS:-7}"
@@ -2141,6 +2174,30 @@ ensure_dirs() {
   # Parent root only; music sources (subfolders / NFS / rclone mounts) are
   # assembled by the operator per docs/SETUP-NAVIDROME.md.
   mkdir -p "${NAVIDROME_MUSIC_ROOT:-$DOMUM_MEDIA_ROOT/music}"
+  # Aurral runs as uid 61001, a dedicated account owning nothing else, so its
+  # directories must be owned by it -- the container is read-only and drops
+  # every capability, so it cannot chown anything itself at startup.
+  if [[ "${ENABLE_AURRAL:-0}" == "1" ]]; then
+    install -d -o "${AURRAL_UID:-61001}" -g "${AURRAL_UID:-61001}" -m 0700 \
+      "${AURRAL_DATA_DIR:-$DOMUM_DATA_ROOT/aurral/config}" \
+      "${AURRAL_DATA_DIR:-$DOMUM_DATA_ROOT/aurral/config}/home"
+    install -d -o "${AURRAL_UID:-61001}" -g "${AURRAL_UID:-61001}" -m 0755 \
+      "${AURRAL_LIBRARY_DIR:-$DOMUM_MEDIA_ROOT/aurral/library}" \
+      "${AURRAL_EXPORTS_DIR:-$DOMUM_MEDIA_ROOT/aurral/exports}"
+    install -d -o "${AURRAL_UID:-61001}" -g "${AURRAL_UID:-61001}" -m 0750 \
+      "${AURRAL_STAGING_DIR:-$DOMUM_MEDIA_ROOT/aurral/staging}"
+    # The stub that keeps cloudflared from opening a public tunnel. It must
+    # EXIST before the container starts: compose would otherwise create a
+    # DIRECTORY at that path, the mount would shadow the real binary with an
+    # unexecutable directory, and the failure would look like a bug in Aurral.
+    install -d -m 0755 "$(dirname "${AURRAL_CLOUDFLARED_STUB:-$DOMUM_DATA_ROOT/aurral/stubs/disabled}")"
+    if [[ ! -f "${AURRAL_CLOUDFLARED_STUB:-$DOMUM_DATA_ROOT/aurral/stubs/disabled}" ]]; then
+      printf '%s\n' '#!/bin/sh' \
+        'echo "cloudflared is disabled on this host: a quick tunnel is a public route to the Aurral UI." >&2' \
+        'exit 1' > "${AURRAL_CLOUDFLARED_STUB:-$DOMUM_DATA_ROOT/aurral/stubs/disabled}"
+      chmod 0755 "${AURRAL_CLOUDFLARED_STUB:-$DOMUM_DATA_ROOT/aurral/stubs/disabled}"
+    fi
+  fi
   mkdir -p "${CALIBRE_WEB_LIBRARY_DIR:-$DOMUM_MEDIA_ROOT/books}"
   mkdir -p "${KAVITA_LIBRARY_DIR:-$DOMUM_MEDIA_ROOT/books}"
 
@@ -9733,6 +9790,7 @@ managed_route_hosts() {
   [[ "${ENABLE_UPTIME_KUMA:-0}" == "1" ]] && hosts+=("uptime-kuma|status-media.${DOMUM_DOMAIN:-}")
   [[ "${ENABLE_IMMICH:-0}" == "1" ]]      && hosts+=("immich|photos.${DOMUM_DOMAIN:-}")
   [[ "${ENABLE_IMMICHFRAME:-0}" == "1" ]] && hosts+=("immichframe|${IMMICHFRAME_HOST:-}")
+  [[ "${ENABLE_AURRAL:-0}" == "1" ]]      && hosts+=("aurral|${AURRAL_HOST:-}")
   printf '%s\n' "${hosts[@]}"
 }
 
@@ -10606,7 +10664,7 @@ migrate_stage() { echo "[domum-media] migrate[$1] $2"; }
 # Services whose state directory may be migrated. Anything else is refused.
 migrate_allowed_service() {
   case "$1" in
-    jellyfin|plex|navidrome|calibre-web|kavita|immich) return 0 ;;
+    jellyfin|plex|navidrome|calibre-web|kavita|immich|aurral) return 0 ;;
     *) return 1 ;;
   esac
 }
