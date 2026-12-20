@@ -184,6 +184,15 @@ IMMICHFRAME_IMMICH_URL=http://immich_server:2283
 IMMICHFRAME_CONFIG_DIR=/etc/domum-core-media/secrets/immichframe
 
 IMMICHFRAME_INTERVAL=45
+# single or splitview. Upstream defaults to splitview, which pairs two photos
+# side by side whenever two CONSECUTIVE assets are both portrait. Because
+# consecutive assets come from independent random draws with no de-duplication,
+# the same photo can fill both halves. Default here is single, deliberately
+# against upstream.
+IMMICHFRAME_LAYOUT=single
+# Ken Burns: slow zoom and drift across each photo. 1 = on.
+IMMICHFRAME_IMAGE_ZOOM=1
+IMMICHFRAME_IMAGE_PAN=1
 IMMICHFRAME_LOG_LEVEL=Information
 IMMICHFRAME_MEM_LIMIT=768m
 IMMICHFRAME_CPUS=1.0

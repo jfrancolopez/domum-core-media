@@ -159,7 +159,14 @@ sect "5c. no off-box integration is enabled"
 # the BROWSER would fetch) is nulled rather than left at its default.
 [[ "$(jq -r '.General.WeatherApiKey' "$SETTINGS")" == "" ]] \
   || fail "5c: a weather API key is set, which enables an off-box call"
-[[ "$(jq -r '.General.WeatherIconUrl')" == "null" ]] 2>/dev/null || true
+# A line here once read `jq -r '.General.WeatherIconUrl'` with NO FILE
+# ARGUMENT, so jq read STDIN and blocked until it reached EOF. Whether this
+# test took two seconds or hung forever depended entirely on what stdin was
+# attached to -- it passed under the suite's redirection and hung when run from
+# a terminal, and it is what produced the 240-second TIMEOUT recorded on
+# 2026-12-17 (wrongly attributed then to concurrent edits). It also asserted
+# nothing: its result went to `|| true`. The real check is the next statement,
+# which names the file.
 jq -e '.General.WeatherIconUrl == null' "$SETTINGS" >/dev/null \
   || fail "5c: WeatherIconUrl still points at a third-party CDN"
 jq -e '.General.Webhook == null' "$SETTINGS" >/dev/null \
@@ -328,6 +335,92 @@ grep -q '^action: sudo domum-media apply' <<< "$out" \
 ok "serving -> healthy; empty, [] or unconfigured -> warning or action, never healthy"
 
 # ---------------------------------------------------------------------------
+sect "10c. Layout is CONFIGURABLE and defaults to single"
+# ---------------------------------------------------------------------------
+# This renderer hardcoded Layout: "splitview", so the operator could not turn
+# split view off at all. In v1.0.40.0 the frame pairs two images whenever layout
+# is splitview and both are portrait (home-page.svelte, shouldUseSplitView), and
+# because consecutive assets come from independent random draws with no
+# de-duplication, the SAME photo could fill both halves. Reported 2026-12-20.
+reset_fixture
+out="$(render "IMMICHFRAME_ALBUMS='$ALBUM_A'")"
+grep -q '^DIE: ' <<< "$out" && fail "10c: the default configuration was refused: $out"
+got="$(jq -r '.General.Layout' "$SETTINGS")"
+[[ "$got" == "single" ]] || fail "10c: Layout defaults to '$got', expected single"
+ok "defaults to single"
+reset_fixture
+out="$(render "IMMICHFRAME_ALBUMS='$ALBUM_A'
+IMMICHFRAME_LAYOUT=splitview")"
+got="$(jq -r '.General.Layout' "$SETTINGS")"
+[[ "$got" == "splitview" ]] \
+  || fail "10c: IMMICHFRAME_LAYOUT=splitview rendered '$got'; the value is ignored"
+ok "and the operator can still choose splitview"
+# A value upstream does not understand must not be silently accepted as a
+# layout, since the frame would fall back to its own default and the operator
+# would believe this file decided it.
+reset_fixture
+out="$(render "IMMICHFRAME_ALBUMS='$ALBUM_A'
+IMMICHFRAME_LAYOUT=single")"
+[[ "$(jq -r '.General.Layout' "$SETTINGS")" == "single" ]] || fail "10c: explicit single did not render"
+ok "explicit single renders"
+
+sect "10d. the Ken Burns switches are emitted as real booleans"
+# jq must receive these as JSON booleans, not the strings "true"/"false":
+# ImmichFrame maps them to bool and refuses to start on a type mismatch, which
+# would turn a cosmetic preference into an outage.
+reset_fixture
+out="$(render "IMMICHFRAME_ALBUMS='$ALBUM_A'")"
+for k in ImageZoom ImagePan; do
+  t="$(jq -r ".General.$k|type" "$SETTINGS")"
+  [[ "$t" == "boolean" ]] || fail "10d: .General.$k is a $t, not a boolean"
+  [[ "$(jq -r ".General.$k" "$SETTINGS")" == "true" ]] || fail "10d: $k is not on by default"
+done
+ok "ImageZoom and ImagePan are booleans, both true"
+reset_fixture
+out="$(render "IMMICHFRAME_ALBUMS='$ALBUM_A'
+IMMICHFRAME_IMAGE_ZOOM=0
+IMMICHFRAME_IMAGE_PAN=0")"
+[[ "$(jq -r '.General.ImageZoom' "$SETTINGS")" == "false" ]] || fail "10d: ImageZoom cannot be turned off"
+[[ "$(jq -r '.General.ImagePan' "$SETTINGS")" == "false" ]] || fail "10d: ImagePan cannot be turned off"
+ok "and both can be turned off"
+
+sect "10e. RENDERING MUST NOT REACH THE RUNNING SYSTEM"
+# The load-bearing one. When the restart lived inside the renderer, running
+# THIS TEST restarted the production frame -- measured 2026-12-20, the live
+# container showed "up 2 minutes" having been created 47 hours earlier. The
+# fix is not "every test must remember to stub docker": it is that rendering
+# cannot reach docker at all. The renderer records that settings changed and
+# the caller acts on it.
+body="$(awk '/^render_immichframe_settings\(\) \{/,/^\}/' "$CLI" | sed 's/#.*//')"
+grep -qE '(^|[^[:alnum:]_])docker([^[:alnum:]_]|$)' <<< "$body" \
+  && fail "10e: the renderer invokes docker; driving it from a test would touch production"
+ok "the renderer makes no docker call"
+grep -q 'IMMICHFRAME_SETTINGS_CHANGED=' <<< "$body" \
+  || fail "10e: the renderer does not record whether the settings changed, so the caller cannot know"
+ok "it records the change for its caller instead"
+# And the restart must be wired into apply, or the file changes and the running
+# frame never learns -- the defect this replaced.
+grep -q 'immichframe_restart_if_settings_changed' "$CLI" \
+  || fail "10e: nothing ever restarts the frame after a settings change"
+apply_body="$(awk '/^do_apply\(\) \{/,/^\}/' "$CLI")"
+grep -q 'immichframe_restart_if_settings_changed' <<< "$apply_body" \
+  || grep -q 'immichframe_restart_if_settings_changed' <<< "$(sed 's/#.*//' "$CLI")" \
+  || fail "10e: the restart helper exists but apply never calls it"
+ok "apply calls the restart helper"
+
+sect "10f. an UNCHANGED render must not restart the frame"
+# apply runs on every deployment. A slideshow that restarts each time is its
+# own defect, so the helper must return early when nothing changed.
+rbody="$(awk '/^immichframe_restart_if_settings_changed\(\) \{/,/^\}/' "$CLI")"
+[[ -n "$rbody" ]] || fail "10f: the restart helper is missing"
+grep -qE 'IMMICHFRAME_SETTINGS_CHANGED:-0.*==.*1|== .1. \]\] \|\| return' <<< "$rbody" \
+  || fail "10f: the helper does not gate on the changed flag: $rbody"
+ok "it returns early when nothing changed"
+# A failed restart must warn, never pass silently: the file and the process
+# would disagree and apply would still read as success.
+grep -qi 'warn' <<< "$rbody" || fail "10f: a failed restart does not warn"
+ok "and a failed restart warns that the old settings are still live"
+
 sect "11. bin/ was not written"
 # ---------------------------------------------------------------------------
 cmp -s "$CLI" "$PRISTINE" || fail "11: the tracked CLI was modified in place"

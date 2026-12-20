@@ -325,6 +325,12 @@ jobs:
       - name: Traefik dynamic orphan sweep smoke test
         run: tests/traefik-dynamic-orphan-sweep-smoke.sh
 
+      # A service registered in some protection registries and not the rest
+      # looks managed while being unprotected. Derived from the service
+      # registry, so the next service added is covered too.
+      - name: Snapshot registry consistency smoke test
+        run: tests/snapshot-registry-consistency-smoke.sh
+
       - name: ImmichFrame container contract smoke test
         run: tests/immichframe-compose-smoke.sh
 

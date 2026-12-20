@@ -1706,6 +1706,18 @@ export_env_for_compose() {
   export IMMICHFRAME_AUTO_UPDATE="${IMMICHFRAME_AUTO_UPDATE:-0}"
   export IMMICHFRAME_AUTO_UPDATE_DELAY_DAYS="${IMMICHFRAME_AUTO_UPDATE_DELAY_DAYS:-30}"
   export IMMICHFRAME_HOST="${IMMICHFRAME_HOST:-frame.${DOMUM_DOMAIN}}"
+  # single or splitview. Upstream defaults to splitview and this renderer
+  # HARDCODED it, so the operator could not turn it off at all. In v1.0.40.0 the
+  # frame splits only when layout is splitview AND two consecutive assets are
+  # both portrait (immichFrame.Web/.../home-page.svelte, shouldUseSplitView).
+  # Default single here, deliberately against upstream: the operator reported
+  # 2026-12-20 that almost every photo was paired, and that the SAME photo
+  # sometimes filled both halves -- which it can, because consecutive assets
+  # come from independent random draws with no de-duplication.
+  export IMMICHFRAME_LAYOUT="${IMMICHFRAME_LAYOUT:-single}"
+  # Ken Burns: slow zoom and drift. Off upstream, on here by request.
+  export IMMICHFRAME_IMAGE_ZOOM="${IMMICHFRAME_IMAGE_ZOOM:-1}"
+  export IMMICHFRAME_IMAGE_PAN="${IMMICHFRAME_IMAGE_PAN:-1}"
   export IMMICHFRAME_CONFIG_DIR="${IMMICHFRAME_CONFIG_DIR:-$SECRETS_DIR/immichframe}"
   # In-cluster, so the API key and the photo bytes never leave the host. The
   # public hostname would work too and was measured to work, but it exits to
@@ -1798,13 +1810,22 @@ export_env_for_compose() {
   # nuisance; the alternative fallback of leaving it unset means uniquelocal --
   # every private address, i.e. every LAN client -- which is the vulnerability.
   # A nuisance that is safe beats a default that is not.
-  if [[ -z "${AURRAL_TRUST_PROXY:-}" ]]; then
-    AURRAL_TRUST_PROXY="$(docker network inspect domum-proxy \
+  #
+  # Gated on ENABLE_AURRAL and bounded by a timeout, both deliberately. Without
+  # the gate this put a docker-daemon call in the CONFIG-LOADING path, which
+  # every subcommand pays -- including ones with nothing to do with containers
+  # -- and which made tests that source this file repeatedly crawl (measured
+  # 2026-12-20: immichframe-settings-render-smoke sources it 18 times and went
+  # from 2 seconds to over 100). Without the timeout, an unresponsive docker
+  # daemon would wedge the CLI itself rather than just the thing it was asked
+  # to do.
+  if [[ "${ENABLE_AURRAL:-0}" == "1" && -z "${AURRAL_TRUST_PROXY:-}" ]]; then
+    AURRAL_TRUST_PROXY="$(timeout 5 docker network inspect domum-proxy \
       --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null \
       | tr -d '[:space:]')"
     [[ -n "$AURRAL_TRUST_PROXY" ]] || AURRAL_TRUST_PROXY=loopback
   fi
-  export AURRAL_TRUST_PROXY
+  export AURRAL_TRUST_PROXY="${AURRAL_TRUST_PROXY:-loopback}"
   export AURRAL_SAFE_MODE="${AURRAL_SAFE_MODE:-true}"
   export AURRAL_LOG_LEVEL="${AURRAL_LOG_LEVEL:-info}"
   export AURRAL_MEM_LIMIT="${AURRAL_MEM_LIMIT:-1536m}"
@@ -1898,6 +1919,8 @@ ShowTagsDesc
 ShowAlbumName
 ShowImageLocation
 DownloadImages
+ImageZoom
+ImagePan
 Layout
 Style
 WeatherApiKey
@@ -1977,6 +2000,11 @@ immichframe_split_csv() {  # $1 = raw value
   return 0
 }
 
+# Set by render_immichframe_settings, consumed by
+# immichframe_restart_if_settings_changed. Separated so that rendering has no
+# way to reach the running system.
+IMMICHFRAME_SETTINGS_CHANGED=0
+
 render_immichframe_settings() {
   [[ "${ENABLE_IMMICHFRAME:-0}" == "1" ]] || return 0
   cmd_exists jq || die "jq is required to render the ImmichFrame configuration (apt install -y jq)."
@@ -2049,6 +2077,9 @@ To deliberately run it unauthenticated: IMMICHFRAME_ALLOW_UNAUTHENTICATED=1"
     --argjson people "$people_json" \
     --argjson tags "$tags_json" \
     --argjson interval "${IMMICHFRAME_INTERVAL:-45}" \
+    --arg layout "${IMMICHFRAME_LAYOUT:-single}" \
+    --argjson zoom "$([[ "${IMMICHFRAME_IMAGE_ZOOM:-1}" == "1" ]] && echo true || echo false)" \
+    --argjson pan "$([[ "${IMMICHFRAME_IMAGE_PAN:-1}" == "1" ]] && echo true || echo false)" \
     '{
       General: {
         Interval: $interval,
@@ -2062,7 +2093,9 @@ To deliberately run it unauthenticated: IMMICHFRAME_ALLOW_UNAUTHENTICATED=1"
         ShowAlbumName: true,
         ShowImageLocation: false,
         DownloadImages: false,
-        Layout: "splitview",
+        ImageZoom: $zoom,
+        ImagePan: $pan,
+        Layout: $layout,
         Style: "none",
         WeatherApiKey: "",
         ShowWeatherDescription: false,
@@ -2103,8 +2136,54 @@ To deliberately run it unauthenticated: IMMICHFRAME_ALLOW_UNAUTHENTICATED=1"
   # when this runs unprivileged in a test fixture; the mode is what matters and
   # is asserted either way.
   chown root:1000 -- "$tmp" 2>/dev/null || true
+  # Did anything actually change? Compared BEFORE the move, because after it
+  # the old content is gone. An unchanged render must not restart the frame:
+  # `apply` runs on every deployment and a slideshow that restarts each time is
+  # its own defect.
+  local settings_changed=0
+  if [[ ! -f "$settings" ]]; then
+    settings_changed=1
+  elif ! cmp -s -- "$tmp" "$settings"; then
+    settings_changed=1
+  fi
+
   mv -f -- "$tmp" "$settings" || { rm -f -- "$tmp"; die "Could not install $settings."; }
   echo "[domum-media] ImmichFrame: rendered $settings ($(jq -r '.Accounts[0].Albums|length' <<< "$rendered") album(s) selected)"
+
+  # Record it; do NOT act on it here. This function is driven directly by
+  # tests, and when the restart lived in it, running
+  # tests/immichframe-settings-render-smoke.sh RESTARTED THE PRODUCTION FRAME
+  # (measured 2026-12-20: container up 2 minutes, created 47 hours earlier).
+  # A test must not reach the running system, and the way to guarantee that is
+  # for the renderer not to be able to either -- not for each test to remember
+  # to stub docker.
+  IMMICHFRAME_SETTINGS_CHANGED="$settings_changed"
+}
+
+# THE FRAME READS Settings.json ONCE, AT STARTUP. It says so itself: "The file
+# is the source of truth; the admin UI is disabled. Restart to apply changes."
+# Until 2026-12-20 `apply` wrote the file and stopped there, so every settings
+# change was a no-op against the running process while `apply` reported success.
+# Measured: a new viewer secret was written at 02:53 and the frame went on
+# accepting the one it read at 02:38, and `doctor immichframe` agreed with the
+# FILE rather than with the process. Same shape as the machine-learning outage:
+# a step that reports success while the running system is unchanged.
+#
+# An UNCHANGED render must not restart anything. `apply` runs on every
+# deployment, and a slideshow that restarts every time would be its own defect.
+immichframe_restart_if_settings_changed() {
+  [[ "${IMMICHFRAME_SETTINGS_CHANGED:-0}" == "1" ]] || return 0
+  if [[ "$(docker inspect -f '{{.State.Running}}' immichframe 2>/dev/null)" != "true" ]]; then
+    echo "[domum-media] ImmichFrame: settings changed; it is not running, so the new file will be read when it starts"
+    return 0
+  fi
+  if docker restart immichframe >/dev/null 2>&1; then
+    echo "[domum-media] ImmichFrame: settings changed, restarted it so they take effect"
+  else
+    # Not fatal to the rest of apply, but it must not read as success: the file
+    # and the running process now disagree about the settings.
+    warn "ImmichFrame settings changed but the restart FAILED. The frame is STILL USING ITS OLD SETTINGS. Restart it by hand: docker restart immichframe"
+  fi
 }
 
 # Every key the renderer emitted must be one ImmichFrame accepts. The container
@@ -2361,7 +2440,14 @@ path_is_subvolume() { domum_is_subvolume "$1"; }
 # subvolume" defect, one layer up: two sources of truth for where a service lives.
 snapshot_subvolumes() {
   local svc path
-  for svc in immich jellyfin plex navidrome calibre-web kavita uptime-kuma traefik; do
+  # aurral was added 2026-12-20. /srv/data/aurral was converted to a subvolume
+  # specifically so snapshots would reach it, and this list -- not the
+  # conversion -- is what decides whether they do. Until it was added,
+  # `snapshot create` reported "6 created, 0 failed" and protected nothing of
+  # Aurral's: a success that covers less than the operator believes.
+  # tests/snapshot-registry-consistency-smoke.sh now derives the expected set
+  # from service_lifecycle_specs so the next service cannot be forgotten here.
+  for svc in immich jellyfin plex navidrome calibre-web kavita aurral uptime-kuma traefik; do
     path="$(service_data_path "$svc" 2>/dev/null)" || continue
     [[ -n "$path" && -d "$path" ]] && printf '%s\n' "$path"
   done
@@ -4831,17 +4917,25 @@ init_host() {
 # /cache is an ML model cache (4 KiB, refetched) and /data is redis's dump.rdb
 # (1.1 MiB of queue state, rebuilt from the database) plus an empty server
 # scratch dir. Never add a destination here to make a gate pass.
+# immichframe is stateless, measured 2026-12-20 rather than assumed: its ONLY
+# mount is /app/Config, bound READ-ONLY, holding the Settings.json that
+# `apply` renders. It writes nothing that survives it. It had no declaration
+# at all until tests/snapshot-registry-consistency-smoke.sh went looking for
+# aurral and found this instead -- which is why that test derives its
+# expected set from the service registry rather than checking one service.
 service_state_models() {
   cat <<'EOF'
 traefik|docker-volume|
 docker-socket-proxy|stateless|
 tailscale|stateless|
 uptime-kuma|docker-volume|
+immichframe|stateless|
 jellyfin|protected-tier|
 plex|protected-tier|
 navidrome|protected-tier|
 calibre-web|protected-tier|
 kavita|protected-tier|
+aurral|protected-tier|
 immich|protected-tier|/cache /data
 restic-rest-server|stateless|
 EOF
@@ -5079,6 +5173,7 @@ apply() {
   # Before the compose run, so a refused configuration stops the apply instead
   # of leaving the frame to fail its own startup after everything else moved.
   render_immichframe_settings
+  immichframe_restart_if_settings_changed
   if [[ "${ENABLE_TRAEFIK:-0}" == "1" ]] && docker inspect traefik >/dev/null 2>&1; then
     echo "[domum-media] Restarting traefik to apply dynamic config..."
     docker restart traefik >/dev/null
